@@ -44,7 +44,10 @@ pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Read a response body as text, refusing past `max` bytes: early, by the
 /// declared length, or as the stream crosses it.
 pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<String> {
-    let too_big = || anyhow!("response exceeds the {} MiB limit", max / (1024 * 1024));
+    let too_big = || match max / (1024 * 1024) {
+        0 => anyhow!("response exceeds the {} KiB limit", max / 1024),
+        mib => anyhow!("response exceeds the {mib} MiB limit"),
+    };
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(too_big());
     }
@@ -56,6 +59,13 @@ pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Stri
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Did reading a response fail on reqwest's timeout? The per-request deadline
+/// runs until the body is read, so a slow body (an SSE reply above all) expires
+/// here rather than on `send`.
+pub fn is_timeout(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout))
 }
 
 /// Marker: the server no longer knows our session (404 with a session id set).
@@ -95,6 +105,10 @@ pub struct HttpUpstream {
     modern: AtomicBool,
     /// Each tool's `x-mcp-header` parameters, recorded as tools are listed.
     param_headers: Mutex<HashMap<String, Vec<ParamHeader>>>,
+    /// The same, for the listing in progress. It replaces `param_headers` once
+    /// the last page is in, so a tool that drops an annotation loses the header
+    /// and a call made mid-listing still has the old ones.
+    listing_headers: Mutex<HashMap<String, Vec<ParamHeader>>>,
 }
 
 impl HttpUpstream {
@@ -106,7 +120,7 @@ impl HttpUpstream {
             .clone();
         let mut headers = Vec::with_capacity(cfg.headers.len());
         for (k, v) in &cfg.headers {
-            headers.push((k.clone(), SecretString::from(secrets.expand(v).await?)));
+            headers.push((k.clone(), secrets.expand(v).await?));
         }
         let oauth = match &cfg.oauth {
             Some(o) => Some(OAuthClient::new(o, &url, secrets).await?),
@@ -132,6 +146,7 @@ impl HttpUpstream {
             stale: AtomicBool::new(false),
             modern: AtomicBool::new(true),
             param_headers: Mutex::new(HashMap::new()),
+            listing_headers: Mutex::new(HashMap::new()),
         };
         let probe = up.request_deadline("server/discover", json!({}), Some(modern::PROBE_TIMEOUT)).await;
         let era = modern::classify_probe(&up.name, &probe)?;
@@ -288,13 +303,10 @@ impl HttpUpstream {
         if let Some(d) = deadline {
             rb = rb.timeout(d);
         }
+        let timed_out = || anyhow::Error::new(TimeoutElapsed { secs: deadline.unwrap_or_default().as_secs() });
         let resp = match rb.send().await {
             Ok(r) => r,
-            Err(e) if deadline.is_some() && e.is_timeout() => {
-                return Err(anyhow::Error::new(TimeoutElapsed {
-                    secs: deadline.unwrap_or_default().as_secs(),
-                }));
-            }
+            Err(e) if deadline.is_some() && e.is_timeout() => return Err(timed_out()),
             Err(e) => {
                 return Err(e).with_context(|| format!("POST {method} to {}", self.url));
             }
@@ -311,9 +323,11 @@ impl HttpUpstream {
             .map(|ct| ct.contains("text/event-stream"))
             .unwrap_or(false);
         let status = resp.status();
-        let text = read_capped(resp, MAX_RESPONSE_BYTES)
-            .await
-            .with_context(|| format!("reading upstream {}'s reply to {method}", self.name))?;
+        let text = match read_capped(resp, MAX_RESPONSE_BYTES).await {
+            Ok(t) => t,
+            Err(e) if deadline.is_some() && is_timeout(&e) => return Err(timed_out()),
+            Err(e) => return Err(e).with_context(|| format!("reading upstream {}'s reply to {method}", self.name)),
+        };
         if status == reqwest::StatusCode::NOT_FOUND && had_session && method != "initialize" {
             return Err(anyhow::Error::new(SessionExpired));
         }
@@ -325,16 +339,17 @@ impl HttpUpstream {
             }
             bail!("upstream {} returned HTTP {status} on {method}: {}", self.name, text.trim());
         }
-        // a catalog-change notification can ride along in an SSE reply
-        if is_sse && text.contains("notifications/tools/list_changed") {
-            self.stale.store(true, Ordering::Relaxed);
-            crate::log_warn!(
-                "upstream {} announced tools/list_changed; re-indexing it on the next request",
-                self.name
-            );
-        }
         let msg = if is_sse {
-            sse_response(&text, id)?
+            let (response, list_changed) = sse_response(&text, id);
+            // a catalog-change notification can ride along in an SSE reply
+            if list_changed {
+                self.stale.store(true, Ordering::Relaxed);
+                crate::log_warn!(
+                    "upstream {} announced tools/list_changed; re-indexing it on the next request",
+                    self.name
+                );
+            }
+            response?
         } else {
             serde_json::from_str::<Value>(&text)
                 .with_context(|| format!("upstream {} sent non-JSON on {method}", self.name))?
@@ -370,10 +385,28 @@ impl HttpUpstream {
 /// Pull the JSON-RPC response with `id` out of an SSE body. SSE frames are
 /// blank-line separated; payload lines start with `data:`. We parse each frame's
 /// data as JSON and return the first that is our response (matching id, or any
-/// message carrying result/error if the server didn't echo the id).
-fn sse_response(body: &str, id: i64) -> Result<Value> {
-    let mut data = String::new();
+/// message carrying result/error if the server didn't echo the id). Also says
+/// whether a frame announced a changed tool list: read off the frame's `method`,
+/// because a tool result that merely quotes the notification's name is not one.
+fn sse_response(body: &str, id: i64) -> (Result<Value>, bool) {
+    let mut found: Option<Value> = None;
     let mut fallback: Option<Value> = None;
+    let mut list_changed = false;
+    for v in sse_frames(body).iter().filter_map(|d| serde_json::from_str::<Value>(d).ok()) {
+        if v.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            list_changed = true;
+        } else if found.is_none() {
+            found = frame_match(v, id, &mut fallback);
+        }
+    }
+    let response = found.or(fallback).ok_or_else(|| anyhow!("no JSON-RPC response found in SSE stream"));
+    (response, list_changed)
+}
+
+/// Each frame's `data:` payload, lines joined.
+fn sse_frames(body: &str) -> Vec<String> {
+    let mut frames = Vec::new();
+    let mut data = String::new();
     for line in body.lines() {
         if let Some(rest) = line.strip_prefix("data:") {
             if !data.is_empty() {
@@ -381,28 +414,22 @@ fn sse_response(body: &str, id: i64) -> Result<Value> {
             }
             data.push_str(rest.trim_start());
         } else if line.trim().is_empty() && !data.is_empty() {
-            if let Some(v) = frame_match(&data, id, &mut fallback) {
-                return Ok(v);
-            }
-            data.clear();
+            frames.push(std::mem::take(&mut data));
         }
     }
     // trailing frame with no terminating blank line
     if !data.is_empty() {
-        if let Some(v) = frame_match(&data, id, &mut fallback) {
-            return Ok(v);
-        }
+        frames.push(data);
     }
-    fallback.ok_or_else(|| anyhow!("no JSON-RPC response found in SSE stream"))
+    frames
 }
 
-/// Parse one SSE frame's data: return it if it is the response we want (id
+/// One SSE frame's message: return it if it is the response we want (id
 /// matches, by the same tolerant rule the stdio client uses — a server that
 /// echoes `"7"` for `7` is matched, not mistaken for someone else's reply);
 /// otherwise remember the first result/error-bearing message as a fallback
-/// (for servers that don't echo the request id). Non-JSON is ignored.
-fn frame_match(data: &str, want: i64, fallback: &mut Option<Value>) -> Option<Value> {
-    let v = serde_json::from_str::<Value>(data).ok()?;
+/// (for servers that don't echo the request id).
+fn frame_match(v: Value, want: i64, fallback: &mut Option<Value>) -> Option<Value> {
     if response_id(&v) == Some(want) {
         return Some(v);
     }
@@ -417,12 +444,24 @@ impl crate::upstream::McpRpc for HttpUpstream {
         &self.name
     }
 
+    fn tools_listed(&self) {
+        if self.is_modern() {
+            *lock(&self.param_headers) = std::mem::take(&mut *lock(&self.listing_headers));
+        }
+    }
+
     async fn rpc(&self, method: &str, params: Value, deadline: Option<std::time::Duration>) -> Result<Value> {
+        let first_page = params.get("cursor").is_none();
         let mut result = self.request_deadline(method, params, deadline).await?;
         if self.is_modern() {
             modern::ensure_complete(&self.name, method, &result)?;
             if method == "tools/list" {
-                lock(&self.param_headers).extend(modern::admit_tools(&self.name, &mut result));
+                let admitted = modern::admit_tools(&self.name, &mut result);
+                let mut listing = lock(&self.listing_headers);
+                if first_page {
+                    listing.clear(); // what an abandoned listing left behind
+                }
+                listing.extend(admitted);
             }
         }
         Ok(result)
@@ -935,7 +974,7 @@ mod tests {
     #[test]
     fn parses_response_from_sse_frames() {
         let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"ok\":true}}\n\n";
-        let v = sse_response(body, 3).unwrap();
+        let v = sse_response(body, 3).0.unwrap();
         assert_eq!(v["result"]["ok"], json!(true));
     }
 
@@ -943,7 +982,7 @@ mod tests {
     fn skips_unrelated_frames_and_finds_matching_id() {
         let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\n\
                     data: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":42}\n\n";
-        let v = sse_response(body, 5).unwrap();
+        let v = sse_response(body, 5).0.unwrap();
         assert_eq!(v["result"], json!(42));
     }
 
@@ -952,7 +991,7 @@ mod tests {
         // a server echoing the id as a string must still be matched to ITS
         // request, not fall through to the "first result-bearing frame"
         let body = "data: {\"jsonrpc\":\"2.0\",\"id\":\"4\",\"result\":{\"ok\":1}}\n\n";
-        assert_eq!(sse_response(body, 4).unwrap()["result"]["ok"], json!(1));
+        assert_eq!(sse_response(body, 4).0.unwrap()["result"]["ok"], json!(1));
     }
 
     #[test]
@@ -960,5 +999,44 @@ mod tests {
         // the application/json path is just serde_json; sanity-check shape
         let v: Value = serde_json::from_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}").unwrap();
         assert!(v.get("result").is_some());
+    }
+
+    #[test]
+    fn only_a_real_notification_announces_changed_tools() {
+        let quoted = "data: {\"id\":1,\"result\":{\"text\":\"notifications/tools/list_changed\"}}\n\n";
+        assert!(!sse_response(quoted, 1).1, "a result that mentions it is not one");
+        // announced after the response, and before it
+        let real = "data: {\"method\":\"notifications/tools/list_changed\"}\n\n";
+        let answer = "data: {\"id\":1,\"result\":{}}\n\n";
+        for body in [format!("{answer}{real}"), format!("{real}{answer}")] {
+            let (response, changed) = sse_response(&body, 1);
+            assert!(changed && response.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_header_annotation_stops_being_sent() {
+        let marked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let m = marked.clone();
+        let srv = testserver::spawn(move |_, got| {
+            if got.body.contains("server/discover") {
+                return Reply::json(format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"supportedVersions":["{}"]}}}}"#, modern::MODERN_VERSION));
+            }
+            if got.body.contains("tools/list") {
+                let mark = if m.load(Ordering::Relaxed) { r#","x-mcp-header":"Region""# } else { "" };
+                return Reply::json(format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"q","inputSchema":{{"type":"object","properties":{{"region":{{"type":"string"{mark}}}}}}}}}]}}}}"#));
+            }
+            Reply::json(r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#)
+        })
+        .await;
+        let up = connect_to(&srv.url(), "").await.unwrap();
+        for sent in [Some("eu"), None] {
+            marked.store(sent.is_some(), Ordering::Relaxed);
+            up.list_tools_ttl(0).await.unwrap();
+            up.rpc("tools/call", json!({"name": "q", "arguments": {"region": "eu"}}), None).await.unwrap();
+            assert_eq!(srv.seen().last().unwrap().header("Mcp-Param-Region"), sent);
+        }
     }
 }

@@ -47,11 +47,57 @@ pub(crate) fn canonical_args(v: &Value) -> String {
     out
 }
 
+/// The arguments' part of a cache key: a digest, because injected
+/// `user_supplied` secrets are among them and would otherwise sit in memory for
+/// as long as the entry does.
+pub(super) fn args_digest(args: &Value) -> String {
+    let d = ring::digest::digest(&ring::digest::SHA256, canonical_args(args).as_bytes());
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Drops an upstream's cached reads when it goes out of scope. Held across a
+/// write, so they go even if the caller hangs up mid-call and the write commits
+/// with nobody waiting for it.
+pub(super) struct BustOnDrop<'a>(pub(super) &'a Surface, pub(super) usize);
+
+impl Drop for BustOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.bust_upstream_cache(self.1);
+    }
+}
+
 impl Surface {
+    /// See `Surface::cache_epoch`.
+    pub(super) fn cache_epoch(&self, idx: usize) -> u64 {
+        lock(&self.cache_epoch).get(&idx).copied().unwrap_or(0)
+    }
+
+    /// Cache a read sent when the upstream's epoch was `epoch`, unless its cached
+    /// reads have been dropped since.
+    pub(super) fn cache_read(&self, key: (String, String), idx: usize, epoch: u64, result: &Value) {
+        let mut cache = lock(&self.read_cache);
+        if self.cache_epoch(idx) != epoch {
+            return;
+        }
+        if cache.len() >= READ_CACHE_MAX_ENTRIES {
+            let ttl = std::time::Duration::from_secs(self.config.read_cache_ttl_s);
+            cache.retain(|_, (at, _)| at.elapsed() < ttl);
+        }
+        if cache.len() >= READ_CACHE_MAX_ENTRIES {
+            // still full: one out, one in
+            let oldest = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(key, (Instant::now(), result.clone()));
+    }
+
     /// Drop every cached read belonging to upstream `idx` (write-through
     /// coherence: a write through this proxy must not leave stale reads behind).
     pub(super) fn bust_upstream_cache(&self, idx: usize) {
         let mut cache = lock(&self.read_cache);
+        *lock(&self.cache_epoch).entry(idx).or_default() += 1;
         if cache.is_empty() {
             return;
         }

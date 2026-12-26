@@ -96,7 +96,8 @@ impl Spec {
         let mut operations = Vec::new();
         if let Some(paths) = root.get("paths").and_then(Value::as_object) {
             for (path, item) in paths {
-                let Some(item) = item.as_object() else { continue };
+                let Some(item) = deref(&root, item).as_object() else { continue };
+                let shared = item.get("parameters").and_then(Value::as_array);
                 for (method, op) in item {
                     let m = method.to_lowercase();
                     if !HTTP_METHODS.contains(&m.as_str()) || !op.is_object() {
@@ -112,7 +113,7 @@ impl Spec {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
-                        raw: op.clone(),
+                        raw: with_shared_params(&root, op, shared),
                     });
                 }
             }
@@ -183,13 +184,9 @@ impl Spec {
                         // the chain cap keeps the raw ref; a size cut says what it left out
                         return Some(if pass.limit == MAX_REF_CHAIN { node.clone() } else { json!({ "$omitted": r }) });
                     }
-                    let mut target = &self.root;
-                    for part in r[2..].split('/') {
-                        match target.get(part) {
-                            Some(t) => target = t,
-                            None => return Some(node.clone()), // dangling
-                        }
-                    }
+                    let Some(target) = lookup(&self.root, r) else {
+                        return Some(node.clone()); // dangling
+                    };
                     let mut next = seen.to_vec();
                     next.push(r.clone());
                     return self.expand(target, depth + 1, &next, pass);
@@ -231,9 +228,30 @@ impl Spec {
     /// fills and the encoding the request uses can never disagree (an op that
     /// lists `application/x-www-form-urlencoded` before `application/json` used
     /// to show the JSON schema but send form-encoded bytes).
+    ///
+    /// Swagger 2.0 has no `requestBody`: an `in: body` parameter is sent as what
+    /// the operation (else the document) `consumes`, JSON when it says nothing.
     pub fn body_media_type(&self, op: &Operation) -> Option<String> {
-        let content = op.raw.get("requestBody")?.get("content")?.as_object()?;
-        pick_media(content).map(|(k, _)| k.clone())
+        if let Some(rb) = op.raw.get("requestBody") {
+            let content = deref(&self.root, rb).get("content")?.as_object()?;
+            return pick_media(content).map(|(k, _)| k.clone());
+        }
+        let params = op.raw.get("parameters")?.as_array()?;
+        let has_body = params
+            .iter()
+            .any(|p| deref(&self.root, p).get("in").and_then(Value::as_str) == Some("body"));
+        if !has_body {
+            return None;
+        }
+        let consumes: Vec<&str> = op
+            .raw
+            .get("consumes")
+            .or_else(|| self.root.get("consumes"))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let json = consumes.iter().find(|m| m.contains("json"));
+        Some(json.or(consumes.first()).copied().unwrap_or("application/json").to_string())
     }
 
     /// Per-query-parameter wire serialization, resolved from each parameter's
@@ -326,6 +344,7 @@ impl Spec {
         let mut query_props = serde_json::Map::new();
         let mut query_req: Vec<String> = Vec::new();
         let mut form_props = serde_json::Map::new();
+        let mut form_req: Vec<String> = Vec::new();
         let mut body = self.body_schema(op, resolve); // OpenAPI 3.0 requestBody
 
         for p in params {
@@ -353,13 +372,19 @@ impl Spec {
                     body = if resolve { self.resolve(&s) } else { s };
                 }
                 "formData" => {
-                    form_props.insert(name, param_prop(p));
+                    form_props.insert(name.clone(), param_prop(p));
+                    if required {
+                        form_req.push(name);
+                    }
                 }
                 _ => {} // header / cookie params are set via config, not agent args
             }
         }
         if body.is_null() && !form_props.is_empty() {
             body = json!({"type": "object", "properties": Value::Object(form_props)});
+            if !form_req.is_empty() {
+                body["required"] = json!(form_req);
+            }
         }
 
         json!({
@@ -372,6 +397,80 @@ impl Spec {
             }
         })
     }
+}
+
+/// Follow a local `$ref` (`#/a/b`) to its target. Segments are JSON Pointer
+/// tokens (RFC 6901): `~1` is `/` and `~0` is `~`, which is how a reference
+/// into `paths` has to be written. In a URI fragment a segment may also be
+/// percent-encoded (`%7Bid%7D`).
+fn lookup<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let step = |node: &'a Value, key: &str| match node {
+        Value::Array(a) => a.get(key.parse::<usize>().ok()?),
+        _ => node.get(key),
+    };
+    let mut node = root;
+    for raw in reference.strip_prefix("#/")?.split('/') {
+        let unescape = |s: &str| s.replace("~1", "/").replace("~0", "~");
+        node = step(node, &unescape(raw)).or_else(|| step(node, &unescape(&percent_decode(raw)?)))?;
+    }
+    Some(node)
+}
+
+/// `%XX` decoding for one pointer segment; `None` if there is nothing to decode
+/// or the result isn't UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten();
+        match hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `node` itself, or what its `$ref` chain ends at. Shallow: nested refs stay.
+/// A dangling or endless chain gives the last node reached.
+fn deref<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+    let mut cur = node;
+    for _ in 0..MAX_REF_CHAIN {
+        let next = cur.get("$ref").and_then(Value::as_str).and_then(|r| lookup(root, r));
+        match next {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
+    cur
+}
+
+/// An operation with its path item's `parameters` folded in. OpenAPI lets a path
+/// declare them once for every method; an operation overrides one by repeating
+/// its `name` and `in`.
+fn with_shared_params(root: &Value, op: &Value, shared: Option<&Vec<Value>>) -> Value {
+    let mut op = op.clone();
+    let Some(shared) = shared.filter(|s| !s.is_empty()) else { return op };
+    let key = |p: &Value| {
+        let p = deref(root, p);
+        (p.get("name").cloned(), p.get("in").cloned())
+    };
+    let own = op.get("parameters").and_then(Value::as_array).cloned().unwrap_or_default();
+    let overridden: Vec<_> = own.iter().map(key).collect();
+    let mut params: Vec<Value> = shared.iter().filter(|p| !overridden.contains(&key(p))).cloned().collect();
+    params.extend(own);
+    op["parameters"] = Value::Array(params);
+    op
 }
 
 /// One rule for choosing among a request body's declared media types:
@@ -716,5 +815,58 @@ mod tests {
         let schema = s.body_schema(s.get("Op").unwrap(), true);
         assert_eq!(schema["properties"]["b"]["properties"]["name"]["type"], "string");
         assert!(!schema.to_string().contains("$omitted"));
+    }
+
+    #[test]
+    fn path_item_parameters_apply_to_every_operation_unless_overridden() {
+        let s = Spec::from_value(json!({
+            "paths": {"/w/{id}": {
+                "parameters": [
+                    {"$ref": "#/components/parameters/Id"},
+                    {"name": "limit", "in": "query", "schema": {"type": "string"}}
+                ],
+                "get": {"operationId": "Get", "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer"}}]},
+                "delete": {"operationId": "Delete"}
+            }},
+            "components": {"parameters": {"Id": {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}}}
+        })).unwrap();
+        let get = s.tool_input_schema(s.get("Get").unwrap());
+        assert_eq!(get["properties"]["path_params"]["required"], json!(["id"]), "{get}");
+        assert_eq!(get["properties"]["query_params"]["properties"]["limit"]["type"], "integer", "the operation's own wins");
+        let delete = s.tool_input_schema(s.get("Delete").unwrap());
+        assert_eq!(delete["properties"]["query_params"]["properties"]["limit"]["type"], "string");
+    }
+
+    #[test]
+    fn the_body_media_type_is_found_through_a_ref_and_in_swagger2() {
+        let s = Spec::from_value(json!({
+            "paths": {"/w": {"post": {"operationId": "P", "requestBody": {"$ref": "#/components/requestBodies/W"}}}},
+            "components": {"requestBodies": {"W": {"content": {"application/json": {"schema": {"type": "object"}}}}}}
+        })).unwrap();
+        assert_eq!(s.body_media_type(s.get("P").unwrap()).as_deref(), Some("application/json"));
+
+        let v2 = Spec::from_value(json!({
+            "swagger": "2.0", "consumes": ["application/xml", "application/vnd.x+json"],
+            "paths": {"/w": {
+                "post": {"operationId": "Body", "parameters": [{"name": "b", "in": "body", "schema": {"type": "object"}}]},
+                "put": {"operationId": "Form", "parameters": [
+                    {"name": "file", "in": "formData", "type": "string", "required": true},
+                    {"name": "note", "in": "formData", "type": "string"}]}
+            }}
+        })).unwrap();
+        assert_eq!(v2.body_media_type(v2.get("Body").unwrap()).as_deref(), Some("application/vnd.x+json"));
+        let form = v2.get("Form").unwrap();
+        assert_eq!(v2.body_media_type(form), None, "form fields stay form-encoded");
+        assert_eq!(v2.tool_input_schema(form)["properties"]["body"]["required"], json!(["file"]));
+    }
+
+    #[test]
+    fn a_ref_with_escaped_segments_resolves() {
+        let root = json!({"paths": {"/w/{id}": {"x": 1}}, "a~b": [{"y": 2}]});
+        assert_eq!(lookup(&root, "#/paths/~1w~1{id}/x"), Some(&json!(1)));
+        assert_eq!(lookup(&root, "#/paths/~1w~1%7Bid%7D/x"), Some(&json!(1)));
+        assert_eq!(lookup(&root, "#/a~0b/0/y"), Some(&json!(2)));
+        assert_eq!(lookup(&root, "#/nope"), None);
+        assert_eq!(lookup(&root, "other.yaml#/a"), None);
     }
 }

@@ -56,11 +56,15 @@ impl Chain {
     /// of the file, and verification would read that as tampering — the feature
     /// would cry wolf on every deploy.
     pub fn resume_from(&mut self, path: &str) -> Result<()> {
-        let Ok(text) = std::fs::read_to_string(path) else { return Ok(()) };
-        let Some(last) = text.lines().rfind(|l| !l.trim().is_empty()) else {
-            return Ok(());
+        let last = match last_line(path) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(()),
+            // No log yet. Any other failure is not "empty": starting again at 1
+            // would write the false alarm this function exists to prevent.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("reading the end of {path} to continue its chain")),
         };
-        let v: Value = serde_json::from_str(last)
+        let v: Value = serde_json::from_slice(&last)
             .with_context(|| format!("the last line of {path} is not JSON; refusing to chain onto it"))?;
         let (Some(seq), Some(mac)) = (v.get("seq").and_then(Value::as_u64), v.get("mac").and_then(Value::as_str))
         else {
@@ -89,6 +93,31 @@ impl Chain {
     }
 }
 
+/// The last non-blank line of a file, read from its end: a log is resumed on
+/// every start and may be gigabytes.
+fn last_line(path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const BLOCK: u64 = 64 * 1024;
+    let mut f = std::fs::File::open(path)?;
+    let mut start = f.seek(SeekFrom::End(0))?;
+    let mut tail: Vec<u8> = Vec::new();
+    while start > 0 {
+        let take = start.min(BLOCK);
+        start -= take;
+        f.seek(SeekFrom::Start(start))?;
+        let mut block = vec![0; take as usize];
+        f.read_exact(&mut block)?;
+        block.append(&mut tail);
+        tail = block;
+        let end = tail.trim_ascii_end().len();
+        if let Some(nl) = tail[..end].iter().rposition(|&b| b == b'\n') {
+            return Ok(Some(tail[nl + 1..end].to_vec()));
+        }
+    }
+    let only = tail.trim_ascii();
+    Ok((!only.is_empty()).then(|| only.to_vec()))
+}
+
 /// The MAC of one line: HMAC-SHA256 over the previous MAC, the sequence number,
 /// and the line's content with `mac` removed.
 ///
@@ -96,15 +125,17 @@ impl Chain {
 /// well as being in the body, so a line cannot be moved to another position
 /// without breaking.
 fn mac_for(key: &ring::hmac::Key, prev: &str, seq: u64, line: &Value) -> String {
+    hex(ring::hmac::sign(key, signed_payload(prev, seq, line).as_bytes()).as_ref())
+}
+
+fn signed_payload(prev: &str, seq: u64, line: &Value) -> String {
     let mut body = line.clone();
     if let Some(obj) = body.as_object_mut() {
         obj.remove("mac");
     }
     // serde_json with `preserve_order` keeps insertion order, so a line
     // re-serialised from the file hashes identically to the one written.
-    let payload = format!("{prev}\u{1f}{seq}\u{1f}{body}");
-    let tag = ring::hmac::sign(key, payload.as_bytes());
-    hex(tag.as_ref())
+    format!("{prev}\u{1f}{seq}\u{1f}{body}")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -113,6 +144,12 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let nibble = |b: &u8| (*b as char).to_digit(16).map(|d| d as u8);
+    let pair = |p: &[u8]| Some(nibble(p.first()?)? << 4 | nibble(p.get(1)?)?);
+    s.as_bytes().chunks(2).map(pair).collect()
 }
 
 /// Domain separation for the argument digest: its key is derived from
@@ -165,17 +202,23 @@ impl Verdict {
 
 /// Re-derive every MAC in `path` and report the first line that does not match.
 pub fn verify(path: &str, secret: &str) -> Result<Verdict> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).with_context(|| format!("reading {path}"))?;
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     let mut prev = GENESIS.to_string();
     let mut expect_seq = 1u64;
     let mut failures = Vec::new();
     let mut lines = 0usize;
 
-    for (i, raw) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-        let n = i + 1;
-        lines = n;
-        let v: Value = match serde_json::from_str(raw) {
+    // A line at a time: a log worth verifying can be larger than memory.
+    for (i, raw) in std::io::BufReader::new(file).split(b'\n').enumerate() {
+        let n = i + 1; // the file's own numbering, blank lines included
+        let raw = raw.with_context(|| format!("reading {path}"))?;
+        if raw.trim_ascii().is_empty() {
+            continue;
+        }
+        lines += 1;
+        let v: Value = match serde_json::from_slice(&raw) {
             Ok(v) => v,
             Err(e) => {
                 failures.push((n, format!("not JSON: {e}")));
@@ -193,8 +236,9 @@ pub fn verify(path: &str, secret: &str) -> Result<Verdict> {
             failures.push((n, format!("sequence jumped: expected {expect_seq}, found {seq}")));
             break;
         }
-        let want = mac_for(&key, &prev, seq, &v);
-        if want != mac {
+        let payload = signed_payload(&prev, seq, &v);
+        let genuine = unhex(&mac).is_some_and(|tag| ring::hmac::verify(&key, payload.as_bytes(), &tag).is_ok());
+        if !genuine {
             failures.push((n, "MAC does not match — this line was altered, or the one before it was".into()));
             break;
         }
@@ -359,5 +403,44 @@ mod tests {
         let mut line = json!({"event": "call"});
         chain.stamp(&mut line);
         assert_eq!(line["seq"], json!(1));
+    }
+
+    #[test]
+    fn a_failure_is_reported_at_the_files_own_line_number() {
+        let path = write_log("blank", 3);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\n\n{}", text.replace("t1", "xx"))).unwrap();
+        let v = verify(&path, KEY).unwrap();
+        assert_eq!(v.failures[0].0, 4, "two blank lines, then the second record");
+        assert_eq!(v.lines, 2, "blank lines are not records");
+    }
+
+    #[test]
+    fn resuming_finds_the_last_line_however_long_it_is() {
+        let path = write_log("long", 2);
+        let mut chain = Chain::new(KEY);
+        chain.resume_from(&path).unwrap();
+        for (pad, tail) in [(200_000, "\n"), (10, "\n\n  \n")] {
+            let mut line = json!({"event": "call", "pad": "x".repeat(pad)});
+            chain.stamp(&mut line);
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&format!("{line}{tail}"));
+            std::fs::write(&path, text).unwrap();
+            let mut resumed = Chain::new(KEY);
+            resumed.resume_from(&path).unwrap();
+            assert_eq!((resumed.next_seq, &resumed.prev_mac), (chain.next_seq, &chain.prev_mac));
+        }
+        assert!(verify(&path, KEY).unwrap().ok());
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_not_an_empty_one() {
+        // A directory: there, and never readable as a log. One of our own, because
+        // the system's ends in a separator, which Windows reports as not found.
+        let dir = tmp("a-directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resumed = Chain::new(KEY).resume_from(&dir);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(resumed.is_err());
     }
 }

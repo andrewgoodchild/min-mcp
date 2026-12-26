@@ -25,6 +25,7 @@ impl Surface {
             name_of.insert(id.as_str(), name.as_str());
         }
         let mut collisions = 0usize;
+        let mut overlaid = 0usize;
         let tools: Vec<Value> = cat
             .tools
             .iter()
@@ -44,9 +45,17 @@ impl Surface {
                 if exposed_as.is_some_and(|n| n != sanitize_name(&t.name, 0) && n != sanitize_name(t.id(), 0)) {
                     collisions += 1;
                 }
-                let live_sha = cat.origin_sha.get(t.id()).cloned().unwrap_or_default();
                 let resolved = self.raw_resolved(t);
+                // An overlaid tool's description is patched by now, so its
+                // fingerprint is the one taken at load; any other tool is still
+                // as the upstream wrote it. Same recipe, so a value printed here
+                // for a bare tool is the one to pin when it gains an overlay.
+                let live_sha = match cat.origin_sha.get(t.id()) {
+                    Some(sha) => sha.clone(),
+                    None => tool_fingerprint(&t.description, &resolved),
+                };
                 let overlay = self.config.overlay_for(t.id()).map(|o| {
+                    overlaid += 1;
                     let (status, reasons) = binding_status(o, Some(&resolved), &live_sha);
                     json!({
                         "description": o.description.is_some(),
@@ -84,10 +93,14 @@ impl Surface {
             .collect();
         json!({
             "mode": self.config.mode,
+            // What `schema_sha` covers. Absent from a map saved by 0.5.0 or
+            // earlier, where a spec tool's stopped at its `$ref`s; `map --diff` compares it to say so.
+            "fingerprint": "resolved",
             "tool_count": tools.len(),
-            "exposed_by_name": cat.exposed.len(),
+            "exposed_by_name": tools.iter().filter(|t| !t["exposed_as"].is_null()).count(),
             "renamed_collisions": collisions,
-            "overlaid": self.config.overlays.len(),
+            // the full view counts orphans too; a scoped one can't mention them
+            "overlaid": if visible_only { overlaid } else { self.config.overlays.len() },
             "orphan_overlays": orphan_overlays,
             "tools": tools,
         })
@@ -110,17 +123,20 @@ impl Surface {
         out
     }
 
-    /// Tools whose name or description trips a tool-poisoning rule, each with
-    /// the rules it fired. Drives startup enforcement (`poisoning_policy`).
+    /// Tools whose definition trips a tool-poisoning rule, each with the rules it
+    /// fired. Reads all the text a model is shown: name, description, the
+    /// parameters' own descriptions, and what passthrough forwards beside them
+    /// (title, annotations, output schema). Drives startup enforcement (`poisoning_policy`).
     ///
-    /// Unlike [`Self::lint_report`] this resolves no schemas — the poisoning
-    /// rules read the name and description only — so it is cheap enough to run
-    /// on every start, including for a 1,200-tool spec.
+    /// Unlike [`Self::lint_report`] this resolves no schemas, so it is cheap
+    /// enough to run on every start, including for a 1,200-tool spec. The cost
+    /// is that text behind a spec's `$ref` is seen by the linter only.
     pub(super) fn poisoned_in(cat: &Catalog) -> Vec<(String, Vec<&'static str>)> {
         cat.tools
             .iter()
             .filter_map(|t| {
-                let fired = crate::lint::poisoning(&t.name, &t.description);
+                let schema = cat.patched_schemas.get(t.id()).unwrap_or(&t.input_schema);
+                let fired = crate::lint::poisoning(&t.name, &t.description, schema, &t.extra);
                 (!fired.is_empty()).then(|| (t.id().to_string(), fired))
             })
             .collect()
@@ -163,7 +179,7 @@ impl Surface {
         for (i, t) in cat.tools.iter().enumerate() {
             let schema = self.resolved_schema(&cat, t);
             let origin = self.upstreams.get(t.upstream_idx).map(|b| b.origin(&t.name)).unwrap_or_default();
-            let mut fired = crate::lint::lint(&t.name, &t.description, &schema, crate::lint::is_mutating(&origin));
+            let mut fired = crate::lint::lint(&t.name, &t.description, &schema, &t.extra, crate::lint::is_mutating(&origin));
             if confusable.contains(&i) {
                 fired.push("confusable_descriptions");
             }
@@ -388,6 +404,46 @@ impl Surface {
             warnings.push("no audit log (log_file): nothing records who called what".into());
         } else if !tamper_evident {
             warnings.push("audit log is not tamper-evident (no log_hmac_key)".into());
+        }
+        // Who may set the identity headers is decided by who can connect.
+        let client_certs = cfg.http.tls.as_ref().is_some_and(|t| t.client_ca_file.is_some());
+        if gateway && !client_certs {
+            warnings.push(
+                "trusted_headers without client certificates: anyone who can reach the port can send those headers \
+                 and be any caller (set http.tls.client_ca_file, or make sure only the gateway can connect)"
+                    .into(),
+            );
+        }
+        if bearer && auth.audience.is_none() && auth.protected_resource.is_none() {
+            warnings.push(
+                "bearer tokens are accepted whatever they were issued for: one minted for another service by the \
+                 same issuer works here (set auth.audience)"
+                    .into(),
+            );
+        }
+        if auth.introspection.as_ref().is_some_and(|i| i.fail_open) {
+            warnings.push(
+                "introspection fail_open: when the endpoint cannot be reached, a revoked token is accepted".into(),
+            );
+        }
+        // Every step is scope-checked as its own call, so a composite granted
+        // without its steps is offered to the caller and then fails part-way.
+        for s in &named {
+            let scopes = [s.to_string()];
+            for w in cfg.workflows.iter().filter(|w| cfg.allowed(&w.id, &scopes)) {
+                let mut missing: Vec<&str> =
+                    w.steps.iter().map(|s| s.tool.as_str()).filter(|t| !cfg.allowed(t, &scopes)).collect();
+                missing.sort_unstable();
+                missing.dedup();
+                if !missing.is_empty() {
+                    warnings.push(format!(
+                        "scope {s} grants composite {} but not its step tool(s) {}: on that scope alone it fails when it \
+                         reaches them, after earlier steps have run",
+                        w.id,
+                        missing.join(", ")
+                    ));
+                }
+            }
         }
         let az = cfg.authorizer.as_ref();
         if let Some(a) = az {

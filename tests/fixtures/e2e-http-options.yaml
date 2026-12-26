@@ -1,0 +1,9 @@
+# The optional HTTP listener settings: an extra browser origin, a connection cap.
+upstreams:
+  - name: mini
+    spec: mini-openapi.json
+    base_url: http://127.0.0.1:9
+http:
+  allowed_origins: ["https://app.example.com"]
+  limits:
+    max_connections: 1

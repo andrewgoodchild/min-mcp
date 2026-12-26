@@ -37,7 +37,9 @@ pub(crate) struct Catalog {
     pub(super) exposed: BTreeMap<String, String>,
     pub(super) index: Index,
     /// tool_id -> fingerprint of the RAW upstream tool (description + input
-    /// schema), captured BEFORE overlay patching. `authored_sha` pins this, so a
+    /// schema), captured BEFORE overlay patching, for overlaid tools: only an
+    /// overlay can pin one. A spec tool's `$ref`s are followed first, because a
+    /// change behind one is a change to the tool. `authored_sha` pins this, so a
     /// rug-pull that changes only the top-level description is caught as drift —
     /// not just a schema-shape change.
     pub(super) origin_sha: HashMap<String, String>,
@@ -48,7 +50,7 @@ pub(crate) struct Catalog {
     /// tool_id -> per-operation request headers (overlay `headers:`), with `${…}`
     /// already resolved but per-request generators (`{{uuid}}`, `{{now}}`) still as
     /// tokens — resolved fresh on every call in `dispatch`.
-    pub(super) tool_headers: HashMap<String, Vec<(String, String)>>,
+    pub(super) tool_headers: HashMap<String, Vec<(String, SecretString)>>,
     /// tool_id -> [(field_path, source)] for `user_supplied` fields: stripped from
     /// the agent schema and injected from `source` (`env:VAR`, `file:…`, `vault:…`)
     /// at call time.
@@ -81,7 +83,7 @@ impl Catalog {
         let mut by_id = HashMap::new();
         let mut origin_sha: HashMap<String, String> = HashMap::new();
         let mut patched: HashMap<String, Value> = HashMap::new();
-        let mut tool_headers: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut tool_headers: HashMap<String, Vec<(String, SecretString)>> = HashMap::new();
         let mut user_supplied: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for (up, listed) in upstreams.iter().zip(&listings) {
             for t in listed {
@@ -91,22 +93,21 @@ impl Catalog {
                     continue;
                 }
                 let mut t = t.clone();
-                // Fingerprint the RAW upstream tool (description + schema) BEFORE
-                // any overlay patches it — this is what drift/rug-pull detection
-                // compares against.
-                origin_sha.insert(t.id().to_string(), tool_fingerprint(&t.description, &t.input_schema));
                 // overlays patch the tool at load time (law 1: data, not code)
                 if let Some(o) = config.overlay_for(t.id()) {
+                    // Only overlaid tools pay for resolving their schema at load.
+                    let mut schema = up.resolved_schema(&t.name).unwrap_or_else(|| t.input_schema.clone());
+                    // Fingerprint the RAW upstream tool (description + schema) BEFORE
+                    // any overlay patches it — this is what drift/rug-pull detection
+                    // compares against.
+                    origin_sha.insert(t.id().to_string(), tool_fingerprint(&t.description, &schema));
                     if let Some(d) = &o.description {
                         t.description = d.clone();
                     }
                     // Field patches need each field's real location, which for a
                     // spec tool sits behind a `$ref` in the shallow schema — so
-                    // resolve THIS tool (only overlaid tools pay the cost) and patch
-                    // the resolved schema, stored for `resolved_schema` to serve.
+                    // patch the resolved one, stored for `resolved_schema` to serve.
                     if !o.fields.is_empty() {
-                        let mut schema =
-                            up.resolved_schema(&t.name).unwrap_or_else(|| t.input_schema.clone());
                         apply_field_patches(&mut schema, &o.fields);
                         patched.insert(t.id().to_string(), schema);
                         // Record user-supplied fields for call-time injection (they
@@ -219,13 +220,16 @@ pub(super) fn exposed_names(mode: Mode, tools: &[Arc<ToolDef>]) -> BTreeMap<Stri
     exposed
 }
 
-/// The identity of a listing, to tell a real change from a re-list that
-/// returned the same tools.
-fn listing_fingerprint(tools: &[ToolDef]) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> =
-        tools.iter().map(|t| (t.id().to_string(), tool_fingerprint(&t.description, &t.input_schema))).collect();
-    v.sort_unstable();
-    v
+/// Did a re-list return the same tools? Order aside, every field counts: a
+/// dropped `readOnlyHint` decides what may be cached and what a composite calls
+/// safe to re-run, and passthrough hands the rest to the client.
+fn same_tools(a: &[ToolDef], b: &[ToolDef]) -> bool {
+    let sorted = |tools: &[ToolDef]| {
+        let mut v: Vec<ToolDef> = tools.to_vec();
+        v.sort_by(|x, y| x.id.cmp(&y.id));
+        v
+    };
+    a.len() == b.len() && (a == b || sorted(a) == sorted(b))
 }
 
 impl Surface {
@@ -294,7 +298,7 @@ impl Surface {
             match up.list_tools_ttl(idx).await {
                 Ok((listed, ttl)) => {
                     self.schedule_recheck(idx, ttl);
-                    if listing_fingerprint(&listed) != listing_fingerprint(&current.listings[idx]) {
+                    if !same_tools(&listed, &current.listings[idx]) {
                         crate::log_info!(
                             "upstream {} changed its tools ({} → {}); re-indexing",
                             up.name(),
@@ -314,6 +318,7 @@ impl Surface {
         // the checks refuse is that upstream's alone, and another upstream's
         // legitimate change still goes through.
         let mut accepted: Option<Catalog> = None;
+        let mut changed: Vec<usize> = Vec::new();
         for (idx, listed) in fresh {
             let mut listings = accepted.as_ref().unwrap_or(&current).listings.clone();
             listings[idx] = listed;
@@ -323,7 +328,10 @@ impl Surface {
                 Err(e) => Err(e),
             };
             match built {
-                Ok(c) => accepted = Some(c),
+                Ok(c) => {
+                    accepted = Some(c);
+                    changed.push(idx);
+                }
                 Err(e) => {
                     crate::log_error!("refused upstream {name}'s new tools, still serving its previous ones: {e:#}");
                     // Its signal was consumed; without this a legacy upstream
@@ -338,6 +346,11 @@ impl Surface {
         next.index.inherit_usage(&current.index);
         crate::log_info!("re-indexed: {} tools (was {})", next.tools.len(), current.tools.len());
         *write(&self.catalog) = Arc::new(next);
+        // What the old definitions answered, and whether that was cacheable at
+        // all, may no longer hold.
+        for idx in changed {
+            self.bust_upstream_cache(idx);
+        }
         true
     }
 

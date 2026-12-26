@@ -46,7 +46,9 @@ Host-header validation — driven on a TCP listener by hyper. The MCP endpoint i
 served at the root path (`/`). Two guards sit in front of every request:
 
 - **Origin** — a browser-style cross-origin POST (DNS rebinding) is refused with
-  403. An absent Origin is fine; non-browser clients don't send one.
+  403, and so is `Origin: null`, which any page can send from a sandboxed iframe.
+  An absent Origin is fine; non-browser clients don't send one. List a browser
+  app's origin in `http.allowed_origins` to let it in.
 - **Identity** — with `auth:` configured, each request is authenticated on its
   own (a bearer token, or headers from a trusted gateway) and the resulting
   caller is what that request sees. See [Caller identity](#caller-identity).
@@ -107,6 +109,11 @@ one issuer mints tokens for several services, set both so a token for another
 service doesn't grant scopes here.
 MCP requires the audience check, so `serve --http` warns at startup when a
 verifier is configured without `audience` or `protected_resource`.
+
+A JWKS key verifies RSA (RS256/384/512, PS256/384/512) or elliptic-curve (ES256
+for P-256, ES384 for P-384) signatures. The key decides which, never the token: a
+key that names its `alg` is held to it, and one published for encryption
+(`use: enc`) is skipped.
 
 A JWKS set is **live**. It is fetched at startup (30s timeout, a failure is a
 startup error) and refreshed by the verifier itself: when a token names a `kid`
@@ -304,7 +311,7 @@ works unchanged:
 |---|---|
 | any 2xx | allowed — unless the body is JSON with `"allow": false`, which denies |
 | any 4xx | denied; the reason is the body's `reason` / `message` / `error` / `detail` / `code`, else the text |
-| 5xx, timeout, no connection, redirect off the origin | the authorizer is **unavailable** |
+| 5xx, timeout, no connection, redirect off the origin, a 2xx whose body can't be read or is over 64 KiB | the authorizer is **unavailable** |
 
 A denial returns `AUTHZ_DENIED: <tool> — <reason>` to the agent as an isError
 result and writes an `authz_denied` audit event; the upstream is never called.
@@ -378,6 +385,7 @@ http:
   limits:
     max_body_bytes: 1048576   # default 1 MiB
     max_in_flight: 256        # default
+    max_connections: 1000     # default: no bound
 ```
 
 A body over `max_body_bytes` is refused with **413**, whether or not it declares
@@ -404,7 +412,12 @@ actually costs. [Rate limits](#rate-limits) bound calls per *second*, which is a
 different question, and `timeout_s` and `breaker` bound how long any one call
 may last.
 
-The two caps under `http.limits` apply to that transport only;
+`max_connections` bounds open connections, which is file descriptors and TLS
+handshakes. Past it a new connection waits in the kernel's queue until one
+closes. A client keeps one open for as long as it listens for server messages, so
+allow one or two per client, or the last ones in will never get through.
+
+The caps under `http.limits` apply to that transport only;
 `max_concurrent_calls` applies to stdio as well.
 
 ### Connection deadlines
@@ -420,6 +433,13 @@ deliberately longer than the handshake deadline: at 10s a connection would be
 dropped whenever an agent paused to think, charging a fresh TCP (and TLS)
 handshake to the next tool call. A long-lived SSE stream is unaffected — the
 deadline is on reading a request, not on writing a response.
+
+### Stopping
+
+On SIGTERM or Ctrl-C the server stops accepting, lets calls in flight finish, and
+exits 0, within **10s** (inside the 30s Kubernetes allows). A connection still
+open then, such as an idle event stream, is closed; a second signal closes them at
+once.
 
 ## Rate limits
 
@@ -678,8 +698,9 @@ client secret never goes anywhere else. See
   client certificates are required, or `--allow-remote` is given. Both
   DNS-rebinding headers are validated by rmcp: the `Host` header, and the
   `Origin` header against a loopback allow-list min-mcp supplies. A present
-  Origin must be loopback (any port, either scheme); an absent one is allowed,
-  since non-browser clients don't send one. A cross-origin POST is refused with
+  Origin must be loopback (any port, either scheme) or in `http.allowed_origins`;
+  `null` is refused. An absent one is allowed, since non-browser clients don't
+  send one. A cross-origin POST is refused with
   403.
 - A failed upstream call — transport error, timeout, or the upstream's own
   `isError` — always comes back to the agent as an `isError` tool result with
@@ -695,7 +716,7 @@ client secret never goes anywhere else. See
   accepted socket that produces no request is dropped (connection deadlines).
 - Tool definitions are checked for poisoning at startup (`poisoning_policy`):
   invisible characters, instructions aimed at the model, and references to
-  local credential files. Descriptions only — not arguments, not responses.
+  local credential files. Definitions only — not arguments, not responses.
 - A validly-signed, unexpired token can still be **refused once revoked**
   (`auth.introspection`), and the audit stream can be made **tamper-evident**
   (`log_hmac_key`, checked with `minmcp audit-verify`).

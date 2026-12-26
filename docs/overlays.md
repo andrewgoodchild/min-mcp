@@ -113,12 +113,18 @@ overlays:
       cursor: "data[last].id"           # next cursor (a `[last]` segment = last item)
       into:   "query_params.starting_after"   # where to write it for the next page
       more:   "has_more"                # optional gate; page while true
-      max_pages: 10                     # safety cap
+      max_pages: 10                     # safety cap (default 10)
 ```
 
 Covers cursor-by-last-item (Stripe) and next-token (`cursor: "next_cursor"`,
 `into: "query_params.cursor"`, omit `more`) styles. The merged result has its item
-array replaced by the concatenation and `more` set false.
+array replaced by the concatenation, `more` set false and the cursor set to null.
+
+**A list that stops early says so.** When it hits `max_pages`, a page fails, or
+the cursor stops advancing, `more` stays true, the cursor is the one to continue
+from, and a `PAGINATION:` note says why it stopped and how to carry on. Such a
+list is never cached. Each page is its own request, so `{{uuid}}`, `{{now}}` and
+`{{hash}}` headers are generated afresh for each.
 
 ### `timeout_s` and `breaker` — guard a slow or flaky tool
 
@@ -312,9 +318,11 @@ response:
   `rename`/`set` still run on errors — so secrets are stripped from error bodies.
 - `remove` is the safe default for stripping secrets / PII / noise.
 - `jq` runs last, for reshaping the declarative ops can't express. It is
-  **best-effort**: a program that fails to parse, compile or run leaves the
-  payload unchanged rather than failing the call — including a `halt`, which in
-  jaq's own documented usage would exit the process. Prefer the declarative ops
+  checked when the config loads: a program that doesn't parse or compile is a
+  startup error. One that fails while **running** leaves the payload unchanged
+  rather than failing the call — including a `halt`, which in jaq's own
+  documented usage would exit the process — so don't rely on `jq` to strip a
+  secret; use `remove`. Prefer the declarative ops
   where they suffice; jq numbers are f64 (as in jq itself), so a 128-bit id
   passing *through* a jq program is rewritten even though every other path
   preserves literals.
@@ -352,8 +360,9 @@ The default comes from the config-wide `binding_policy` (`warn`→weak,
 
 ### Drift detection — `authored_sha`
 Run `minmcp map` to print each tool's `schema_sha` (a stable fingerprint over the
-raw upstream **description *and* input schema** — so a rug-pull that changes only
-the description is caught, not just a schema-shape change). Copy it into the
+raw upstream **description *and* input schema**, with a spec's `$ref`s followed —
+so a rug-pull that changes only the description is caught, and so is a change
+inside a shared schema). Copy it into the
 overlay's `authored_sha`. Now min-mcp can tell whether the live tool still matches:
 
 - **ok** — matches; overlay applies.

@@ -13,9 +13,18 @@ impl Surface {
         &self,
         caller: &Caller,
         wf: &crate::config::Workflow,
-        inputs: Value,
+        mut inputs: Value,
+        fields: &[String],
         meta: Option<&Map<String, Value>>,
     ) -> Result<Value> {
+        // Before the first step: found missing at step two, a required input has
+        // already cost step one's write. Not under `preflight: false`, which is
+        // for upstream schemas that overstate their needs; this one is ours.
+        decode_stringified(&wf.inputs, &mut inputs);
+        if let Some(e) = input_error(&wf.inputs, &inputs) {
+            self.log_event(caller, "workflow", json!({"workflow": wf.id, "steps": wf.steps.len(), "refused": "inputs"}));
+            return Ok(text_result(format!("PREFLIGHT_ERROR: {e}"), true));
+        }
         let mut outs: HashMap<String, Value> = HashMap::new();
         for (i, step) in wf.steps.iter().enumerate() {
             let args = resolve_input(&step.input, &inputs, &outs);
@@ -45,13 +54,14 @@ impl Surface {
             );
             return Ok(text_result(format!("WORKFLOW_FAILED: {report}"), true));
         }
-        let final_out: serde_json::Map<String, Value> = wf
-            .outputs
-            .iter()
-            .map(|(name, expr)| (name.clone(), resolve_input(expr, &inputs, &outs)))
-            .collect();
+        let mut final_out = Value::Object(
+            wf.outputs.iter().map(|(name, expr)| (name.clone(), resolve_input(expr, &inputs, &outs))).collect(),
+        );
+        if !fields.is_empty() {
+            final_out = crate::project::project(&final_out, fields);
+        }
         self.log_event(caller, "workflow", json!({"workflow": wf.id, "steps": wf.steps.len()}));
-        Ok(text_result(serde_json::to_string(&Value::Object(final_out)).unwrap_or_default(), false))
+        Ok(text_result(final_out.to_string(), false))
     }
 
     /// `read` only on the upstream's own read-only signal; anything else is
@@ -64,6 +74,24 @@ impl Surface {
             _ => "write",
         }
     }
+}
+
+/// What a composite's `inputs` schema finds wrong with a call. Also catches a
+/// `required` name the schema never describes under `properties`.
+fn input_error(schema: &Value, inputs: &Value) -> Option<Value> {
+    preflight_error(schema, inputs).or_else(|| {
+        let required = schema.get("required")?.as_array()?;
+        // A described one was judged above, null included.
+        let described = |n: &str| schema.get("properties").is_some_and(|p| p.get(n).is_some());
+        let missing = required
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|n| !described(n) && inputs.get(n).is_none_or(Value::is_null))?;
+        Some(json!({
+            "error": "missing_required_field", "field": missing, "required": true,
+            "fix": format!("set {missing} in the arguments, then retry"),
+        }))
+    })
 }
 
 /// Room for the failed step's error text inside the failure report.

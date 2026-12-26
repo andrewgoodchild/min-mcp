@@ -45,27 +45,39 @@ impl Surface {
     /// routing table reads use.
     pub async fn list_resources(&self, caller: &Caller) -> Value {
         let mut resources: Vec<Value> = Vec::new();
-        let mut origin: HashMap<String, usize> = HashMap::new();
         for (idx, up) in self.upstreams.iter().enumerate() {
             if !self.upstream_visible(caller, idx) {
                 continue;
             }
-            for r in up.list_passthrough("resources/list", "resources").await {
-                if let Some(uri) = r.get("uri").and_then(Value::as_str) {
-                    if let Some(prev) = origin.insert(uri.to_string(), idx) {
-                        // Duplicate URI across upstreams: last-listed wins for
-                        // reads. Warn — silent mis-routing is worse than noise.
+            let listed = up.list_passthrough("resources/list", "resources").await;
+            // Replace this upstream's routes and nobody else's: a scoped caller's
+            // listing must not erase what another caller's learned. An empty
+            // answer is also what a failed listing gives, so it erases nothing.
+            if !listed.is_empty() {
+                let mut origin = lock(&self.resource_origin);
+                origin.retain(|_, ups| {
+                    ups.retain(|&u| u != idx);
+                    !ups.is_empty()
+                });
+                for uri in listed.iter().filter_map(|r| r.get("uri").and_then(Value::as_str)) {
+                    let ups = origin.entry(uri.to_string()).or_default();
+                    if ups.contains(&idx) {
+                        continue;
+                    }
+                    ups.push(idx);
+                    ups.sort_unstable();
+                    if ups.len() > 1 {
+                        // Silent mis-routing is worse than noise.
+                        let names: Vec<&str> = ups.iter().map(|&u| self.upstreams[u].name()).collect();
                         crate::log_warn!(
-                            "resource uri {uri:?} listed by two upstreams (#{prev} and #{idx}); reads route to the latter"
+                            "resource uri {uri:?} is listed by several upstreams ({}); a read goes to the last one the caller can see",
+                            names.join(", ")
                         );
                     }
                 }
-                resources.push(r);
             }
+            resources.extend(listed);
         }
-        // Merge rather than replace: a scoped caller's listing must not erase
-        // the routes another caller's listing learned.
-        lock(&self.resource_origin).extend(origin);
         resources.push(json!({
             "uri": SOURCE_MAP_URI,
             "name": "uncompressed-tools",
@@ -91,20 +103,18 @@ impl Surface {
                 {"uri": SOURCE_MAP_URI, "mimeType": "application/json", "text": text}
             ]}));
         }
-        let known = lock(&self.resource_origin).get(uri).copied();
-        let idx = match known {
-            Some(i) => i,
-            None => {
-                let _ = self.list_resources(caller).await; // refresh the routing table
-                let Some(i) = lock(&self.resource_origin).get(uri).copied() else {
-                    return Err(UnknownResource(uri.to_string()).into());
-                };
-                i
-            }
+        let route = || {
+            let ups = lock(&self.resource_origin).get(uri).cloned().unwrap_or_default();
+            ups.into_iter().rev().find(|&u| self.upstream_visible(caller, u)) // invisible, not forbidden
         };
-        if !self.upstream_visible(caller, idx) {
-            return Err(UnknownResource(uri.to_string()).into()); // invisible, not forbidden
+        let mut idx = route();
+        if idx.is_none() {
+            let _ = self.list_resources(caller).await; // refresh the routing table
+            idx = route();
         }
+        let Some(idx) = idx else {
+            return Err(UnknownResource(uri.to_string()).into());
+        };
         self.upstreams[idx].read_resource(uri).await
     }
 

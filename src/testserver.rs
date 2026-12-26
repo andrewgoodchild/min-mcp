@@ -182,3 +182,22 @@ where
     });
     TestServer { addr, seen, hits, peak, shutdown: Some(tx) }
 }
+
+/// A server that sends `head` (a status line and headers) and `body`, then
+/// `stall`s with the connection open or closes it: an answer that never
+/// finishes, which `spawn` can't produce.
+pub fn cut_short(head: &'static str, body: &'static str, stall: std::time::Duration) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { break };
+            let _ = c.read(&mut [0u8; 4096]);
+            let _ = write!(c, "HTTP/1.1 {head}\r\n\r\n{body}");
+            let _ = c.flush();
+            std::thread::sleep(stall);
+        }
+    });
+    url
+}

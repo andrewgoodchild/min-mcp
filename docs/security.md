@@ -65,7 +65,8 @@ Worth reading before you rely on one.
 - **`max_in_flight`** bounds HTTP request *handling*, not upstream work — its
   permit is released before the tool runs. **`max_concurrent_calls`** is the one
   that bounds concurrent upstream calls.
-- **Poisoning checks** read tool *definitions* — name and description. They do
+- **Poisoning checks** read tool *definitions* — the names, descriptions, titles
+  and annotations a model is shown. They do
   not inspect arguments or responses, and `poisoning_policy` is `warn` by
   default, so a flagged tool is still served unless you set `strict`.
 - **Tamper-evident audit** proves the record was not altered. It does not keep a

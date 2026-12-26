@@ -50,7 +50,7 @@ pub fn acceptor(cfg: &TlsConfig) -> Result<Tls> {
     // One provider instance, shared by the server config and the client
     // verifier: two constructions could drift to two different cipher-suite
     // lists the day the provider choice changes.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::crypto::provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .context("selecting TLS protocol versions")?;
