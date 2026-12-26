@@ -435,7 +435,12 @@ mod tests {
 
     #[test]
     fn a_log_that_cannot_be_read_is_not_an_empty_one() {
-        let dir = std::env::temp_dir(); // opens or not by platform; never reads as a log
-        assert!(Chain::new(KEY).resume_from(dir.to_str().unwrap()).is_err());
+        // A directory: there, and never readable as a log. One of our own, because
+        // the system's ends in a separator, which Windows reports as not found.
+        let dir = tmp("a-directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resumed = Chain::new(KEY).resume_from(&dir);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(resumed.is_err());
     }
 }
