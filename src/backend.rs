@@ -75,7 +75,7 @@ impl Backend {
         &self,
         name: &str,
         args: Value,
-        extra_headers: &[(String, String)],
+        extra_headers: &[(String, SecretString)],
         meta: Option<&Map<String, Value>>,
         deadline: Option<std::time::Duration>,
     ) -> Result<Value> {
@@ -89,7 +89,7 @@ impl Backend {
         &self,
         name: &str,
         args: Value,
-        extra_headers: &[(String, String)],
+        extra_headers: &[(String, SecretString)],
         meta: Option<&Map<String, Value>>,
         deadline: Option<std::time::Duration>,
     ) -> Result<(Value, Reach)> {
@@ -215,13 +215,13 @@ impl SpecBackend {
         // store) or `auth_env` (the name of an env var). Missing is non-fatal
         // (inspect needs no key; serve surfaces 401s as tool errors), matching
         // how MCP-server upstreams start without creds.
-        let api_key = match (&cfg.api_key, &cfg.auth_env) {
+        let api_key: SecretString = match (&cfg.api_key, &cfg.auth_env) {
             (Some(template), _) => secrets
                 .expand(template)
                 .await
                 .with_context(|| format!("resolving api_key for upstream {}", cfg.name))?,
-            (None, Some(var)) => std::env::var(var).unwrap_or_default(),
-            (None, None) => String::new(),
+            (None, Some(var)) => std::env::var(var).unwrap_or_default().into(),
+            (None, None) => String::new().into(),
         };
         let spec = Spec::load(spec_path).with_context(|| format!("loading spec {spec_path}"))?;
         Ok(SpecBackend {
@@ -229,7 +229,7 @@ impl SpecBackend {
             spec: Arc::new(spec),
             executor: Executor::new(
                 base_url,
-                SecretString::from(api_key),
+                api_key,
                 cfg.accept.clone(),
                 crate::exec::resolve_headers(&cfg.headers, secrets).await?,
                 cfg.result_format(),
@@ -264,7 +264,7 @@ impl SpecBackend {
         &self,
         op_id: &str,
         args: Value,
-        extra_headers: &[(String, String)],
+        extra_headers: &[(String, SecretString)],
         deadline: Option<std::time::Duration>,
     ) -> Result<(Value, Reach)> {
         let Some(op) = self.spec.get(op_id) else {

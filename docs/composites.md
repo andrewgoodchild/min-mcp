@@ -60,6 +60,13 @@ String values in a step `input` (and in `outputs`) may reference:
 `output: { name: "dotted.path" }` extracts fields from a step's response body
 (e.g. `{ id: id }` keeps `body.id` as `$steps.<id>.id`).
 
+**`inputs` is enforced before the first step.** A call that is missing a
+`required` input, or gives one a value outside its `enum`, is refused with a
+`PREFLIGHT_ERROR` naming the field, and nothing has run. Declare everything the
+later steps need: an undeclared one is only found missing when its step is
+reached, after earlier steps have written. `fields` narrows a composite's outputs
+like any other result.
+
 ## Authoring guidance
 
 Decide, for each step argument, whether it is:

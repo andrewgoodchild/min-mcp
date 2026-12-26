@@ -379,6 +379,12 @@ impl Index {
     }
 
     pub fn search(&self, query: &str, k: usize) -> Vec<(String, f64)> {
+        self.search_where(query, k, |_| true)
+    }
+
+    /// [`Self::search`] over only the ids `keep` accepts. Applied before the cut
+    /// to `k`; scores and order are those of the whole index.
+    pub fn search_where(&self, query: &str, k: usize, keep: impl Fn(&str) -> bool) -> Vec<(String, f64)> {
         let q_tokens = raw_tokens(query);
         let desired = Self::desired_id_tokens(&q_tokens);
         let terse = q_tokens.len() <= SHORT_QUERY_WORDS;
@@ -418,6 +424,7 @@ impl Index {
         if self.opts.rerank {
             self.promote_exact(&normalize_id(query), &mut scored);
         }
+        scored.retain(|(id, _)| keep(id));
         scored.truncate(k);
         scored
     }

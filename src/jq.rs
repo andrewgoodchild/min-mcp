@@ -1,7 +1,9 @@
 //! jq escape hatch for overlays (via `jaq`, a pure-Rust jq). Used only when an
 //! overlay sets `response.jq` — for arbitrary reshaping the declarative
-//! remove/rename/set ops can't express. Best-effort: a program that fails to
-//! parse, compile, or run leaves the payload unchanged (returns None).
+//! remove/rename/set ops can't express. A program that doesn't parse or compile
+//! is refused when the config loads ([`check`]): skipped at call time, it would
+//! let through whatever it was written to strip. One that fails while RUNNING
+//! leaves the payload unchanged (returns None).
 //!
 //! Each distinct program is parsed and compiled once per thread and cached
 //! (overlay programs are a fixed, config-sized set); only the run is per call.
@@ -27,7 +29,7 @@ thread_local! {
     /// program text -> compiled filter, or None for a program that failed to
     /// parse/compile (warned once, then remembered so a broken overlay doesn't
     /// re-parse and re-warn on every call). Thread-local because jaq's values
-    /// are `Rc`-based; the surface runs on one runtime thread behind its mutex.
+    /// are `Rc`-based, so each runtime worker compiles its own copy.
     static COMPILED: RefCell<HashMap<String, Option<Program>>> = RefCell::new(HashMap::new());
 }
 
@@ -53,6 +55,11 @@ fn compile(program: &str) -> Option<Program> {
             None
         }
     }
+}
+
+/// Is `program` valid jq? For config validation.
+pub fn check(program: &str) -> bool {
+    compile(program).is_some()
 }
 
 /// Run `program` over `input`, returning the first output value (or None on any

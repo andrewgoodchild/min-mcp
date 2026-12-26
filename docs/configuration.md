@@ -38,8 +38,8 @@ shadow: false             # score alternative retrievers on real traffic (see be
 | `filters` | Static allow/deny of tools, for everyone. See [Filters](#filters). |
 | `scopes` | Per-caller visibility, keyed off JWT scopes: `rules` (`scope` + `tools` patterns), and `report_only` (default false) — evaluate the rules but only log what they would deny (`would_deny`). See [Transports & auth](transports-and-auth.md#2-define-scope-rules-scopes). |
 | `auth` | How callers are identified: a JWT verifier (HS256 / RS256 / JWKS, with optional `audience` / `issuer` / `subject_claim`), or `trusted_headers` from a gateway; `allow_anonymous`. Over HTTP identity is per request. See [Transports & auth](transports-and-auth.md#caller-identity). |
-| `http` | The HTTP listener's own hardening: `tls` (`cert_file`, `key_file`, and `client_ca_file` for mutual TLS) and `limits` (`max_body_bytes`, `max_in_flight`). See [TLS](transports-and-auth.md#tls-on-the-listener). |
-| `poisoning_policy` | What the server does about a tool whose name or description trips a [tool-poisoning rule](cli.md#lint): `warn` (default — name it and serve it), `strict` (refuse to start), `off`. The check reads names and descriptions only, so it costs nothing at startup. |
+| `http` | The HTTP listener's own hardening: `tls` (`cert_file`, `key_file`, and `client_ca_file` for mutual TLS) and `limits` (`max_body_bytes`, `max_in_flight`, `max_connections`), and `allowed_origins` (browser origins accepted besides loopback). See [TLS](transports-and-auth.md#tls-on-the-listener), [Request caps](transports-and-auth.md#request-caps). |
+| `poisoning_policy` | What the server does about a tool whose definition trips a [tool-poisoning rule](cli.md#lint): `warn` (default — name it and serve it), `strict` (refuse to start), `off`. The check reads the text a definition shows the model and resolves no `$ref`s, so it is cheap at startup. |
 | `authorizer` | An external authorizer asked before every upstream call, Envoy `ext_authz` in shape: `url`, `headers` (`${…}` references), `timeout_ms` (default 1000), `fail_open` (default false — refuse when it cannot answer), `report_only`, `include_arguments` (default true). min-mcp is the gate, not the policy engine. See [External authorizer](transports-and-auth.md#external-authorizer-authorizer). |
 | `auth.introspection` | RFC 7662 token revocation: `url`, `client_id`, `client_secret`, `cache_ttl_s` (default 60 — this is your revocation latency), `fail_open` (default false — refuse when the IdP is unreachable). Bearer tokens only. See [Revocation](transports-and-auth.md#revocation-authintrospection). |
 | `overlays` | Per-tool fixes for a server you don't own: patch descriptions, the input schema (`fields`: required/example/enum/hide/`user_supplied`), errors (`error_hints` + `retryable` + structured `field`), responses, request `defaults`/`headers` (with `{{uuid}}`/`{{hash}}` generators), `aliases`, `paginate`, `verify` checks, and per-tool guards — `timeout_s` (call deadline) and `breaker` (circuit breaker on consecutive failures). See [Overlays](overlays.md). |
@@ -73,7 +73,7 @@ upstreams:
   - name: myserver
     command: npx
     args: ["-y", "@some/mcp-server"]
-    env: { LOG_LEVEL: debug }           # optional literal env vars set on the child
+    env: { API_KEY: "${env:KEY}" }        # optional env vars for the child; ${…} references work
     # cwd: ./subdir                      # optional; defaults to the config's dir
     # optional: true                     # skip with a warning if it can't start (any kind)
     # result_format: raw                 # raw (default for MCP/HTTP): results pass
@@ -168,7 +168,7 @@ request is identified on its own. Semantics: [Transports → Caller identity](tr
 ```yaml
 auth:
   # a JWT verifier — precedence: jwks_url, then jwt_public_key(_file), then jwt_secret
-  jwks_url: https://idp.example.com/.well-known/jwks.json   # RS256 by `kid`; refreshed on rotation and every 10 min
+  jwks_url: https://idp.example.com/.well-known/jwks.json   # by `kid`; RSA or P-256/P-384; refreshed on rotation and every 10 min
   jwt_public_key_file: ./idp.pem                           # RS256 PEM, relative to the config
   jwt_public_key: "-----BEGIN PUBLIC KEY-----\n..."           # RS256 PEM, inline
   jwt_secret: "${MINMCP_JWT_SECRET}"                       # HS256; a ${…} reference, or the
@@ -228,7 +228,7 @@ secrets:
     address: https://vault.example.com:8200   # default: $VAULT_ADDR
     namespace: team-a                          # optional (Vault Enterprise)
     mount: secret                              # KV v2 mount (default "secret")
-    ca_cert: /etc/ssl/private-ca.pem           # optional; default $VAULT_CACERT
+    ca_cert: /etc/ssl/private-ca.pem           # optional, relative to the config; default $VAULT_CACERT
     auth:                                      # exactly one of the three
       token_env: VAULT_TOKEN                   # a static token (the default source)
       approle: { role_id: "${VAULT_ROLE_ID}", secret_id: "${VAULT_SECRET_ID}", mount: approle }
@@ -270,9 +270,8 @@ An unresolvable reference is a hard error — min-mcp fails loudly rather than
 sending an empty credential upstream. Full store configuration and the
 `user_supplied` sources are in [Transports & auth → Secrets](transports-and-auth.md#secrets).
 
-Subprocess `env:` values are **literal** (no expansion); the child also inherits
-min-mcp's own environment, so pass a secret to a subprocess by exporting it
-before launching min-mcp, not by embedding it in the config.
+Subprocess `env:` values are references too, resolved once at startup and reused
+if the child is respawned. The child also inherits min-mcp's own environment.
 
 ## Examples
 

@@ -47,7 +47,7 @@ impl OAuthClient {
             client,
             token_url: cfg.token_url.clone(),
             client_id: cfg.client_id.clone(),
-            client_secret: SecretString::from(secrets.expand(&cfg.client_secret).await?),
+            client_secret: secrets.expand(&cfg.client_secret).await?,
             scope: cfg.scope.clone(),
             resource: match cfg.resource.as_deref() {
                 Some("") => None,

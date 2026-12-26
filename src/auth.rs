@@ -1,8 +1,8 @@
 //! Derive a caller's identity from a validated JWT, so scope-based tool
 //! visibility rests on a signed token rather than a hand-typed flag.
 //!
-//! Three verifier kinds, in config-precedence order: a JWKS endpoint (RS256,
-//! keys selected by the token's `kid`), a configured RS256 public key (PEM), or
+//! Three verifier kinds, in config-precedence order: a JWKS endpoint (RSA and
+//! P-256/P-384 keys, selected by the token's `kid`), a configured RS256 public key (PEM), or
 //! an HS256 shared secret (the internal-gateway case). The surface
 //! (`JwtVerifier::caller` -> who this is) is identical across all three.
 //!
@@ -22,7 +22,7 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
 
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
 
 use crate::caller::Caller;
 use crate::secrets::Secrets;
@@ -41,9 +41,9 @@ pub struct ClaimChecks {
 
 /// Resolved key material for validating caller JWTs.
 pub enum JwtVerifier {
-    Hs256(Vec<u8>),
+    Hs256(SecretSlice<u8>),
     Rs256(DecodingKey),
-    /// kid -> RSA public key, from a JWKS document; refreshed from its URL.
+    /// kid -> public key, from a JWKS document; refreshed from its URL.
     Jwks(Jwks),
 }
 
@@ -56,8 +56,21 @@ const JWKS_MAX_AGE: Duration = Duration::from_secs(600);
 /// Bound on one JWKS fetch (startup and refresh alike).
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most read of a JWKS document. Real ones hold a handful of keys.
+const JWKS_MAX_BYTES: usize = 1024 * 1024;
+
+/// One published key, and the signature algorithms it may verify. The KEY says
+/// which those are, never the token: a header's `alg` is attacker-controlled, so
+/// it only ever selects from this list (and no list holds a symmetric one).
+pub struct JwksKey {
+    key: DecodingKey,
+    algs: Vec<Algorithm>,
+}
+
+type JwksKeys = HashMap<String, Arc<JwksKey>>;
+
 pub struct Jwks {
-    keys: RwLock<HashMap<String, Arc<DecodingKey>>>,
+    keys: RwLock<JwksKeys>,
     /// Where the set came from, for refreshes; None for a static document
     /// (tests), which never refreshes.
     source: Option<JwksSource>,
@@ -75,7 +88,7 @@ struct JwksSource {
 }
 
 impl Jwks {
-    fn key(&self, kid: &str) -> Option<Arc<DecodingKey>> {
+    fn key(&self, kid: &str) -> Option<Arc<JwksKey>> {
         read(&self.keys).get(kid).cloned()
     }
 
@@ -117,7 +130,7 @@ impl Jwks {
     /// A set with a refresh source whose last attempt is backdated by `ago` —
     /// so a test can exercise the on-miss refetch without waiting a minute.
     #[cfg(test)]
-    fn with_source_for_test(keys: HashMap<String, Arc<DecodingKey>>, url: &str, ago: Duration) -> Self {
+    fn with_source_for_test(keys: JwksKeys, url: &str, ago: Duration) -> Self {
         Jwks {
             keys: RwLock::new(keys),
             source: Some(JwksSource {
@@ -163,7 +176,7 @@ impl JwtVerifier {
         let token = token.trim();
         match self {
             JwtVerifier::Hs256(secret) => {
-                verify(token, Algorithm::HS256, &DecodingKey::from_secret(secret), checks)
+                verify(token, Algorithm::HS256, &DecodingKey::from_secret(secret.expose_secret()), checks)
             }
             JwtVerifier::Rs256(key) => verify(token, Algorithm::RS256, key, checks),
             JwtVerifier::Jwks(set) => {
@@ -185,7 +198,10 @@ impl JwtVerifier {
                         set.key(&kid).ok_or_else(|| anyhow!("no JWKS key for kid {kid:?}"))?
                     }
                 };
-                verify(token, Algorithm::RS256, &key, checks)
+                if !key.algs.contains(&hdr.alg) {
+                    bail!("JWT is signed with {:?}, which JWKS key {kid:?} does not allow", hdr.alg);
+                }
+                verify(token, hdr.alg, &key.key, checks)
             }
         }
     }
@@ -238,39 +254,86 @@ struct JwksDoc {
 struct Jwk {
     kty: String,
     kid: Option<String>,
+    /// `sig` or `enc`; absent means unrestricted.
+    #[serde(rename = "use")]
+    usage: Option<String>,
+    alg: Option<String>,
+    // RSA
     n: Option<String>,
     e: Option<String>,
+    // EC
+    crv: Option<String>,
+    x: Option<String>,
+    y: Option<String>,
 }
 
-/// Parse a JWKS document into a kid -> key map (RSA keys only).
-fn parse_jwks(json: &str) -> Result<HashMap<String, Arc<DecodingKey>>> {
+const RSA_ALGS: [Algorithm; 6] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+];
+
+impl Jwk {
+    /// The verification key and what it may verify, or `None` for one min-mcp
+    /// has no use for: an encryption key, another key type, a missing part. A
+    /// key that names its `alg` is held to it.
+    fn usable(&self) -> Result<Option<JwksKey>> {
+        if self.usage.as_deref().is_some_and(|u| u != "sig") {
+            return Ok(None);
+        }
+        let (key, family) = match (self.kty.as_str(), self.crv.as_deref()) {
+            ("RSA", _) => {
+                let (Some(n), Some(e)) = (&self.n, &self.e) else { return Ok(None) };
+                (DecodingKey::from_rsa_components(n, e)?, RSA_ALGS.to_vec())
+            }
+            ("EC", Some(curve @ ("P-256" | "P-384"))) => {
+                let (Some(x), Some(y)) = (&self.x, &self.y) else { return Ok(None) };
+                let alg = if curve == "P-256" { Algorithm::ES256 } else { Algorithm::ES384 };
+                (DecodingKey::from_ec_components(x, y)?, vec![alg])
+            }
+            _ => return Ok(None),
+        };
+        let algs = match &self.alg {
+            None => family,
+            Some(named) => family.into_iter().filter(|a| format!("{a:?}") == *named).collect(),
+        };
+        Ok((!algs.is_empty()).then_some(JwksKey { key, algs }))
+    }
+}
+
+/// Parse a JWKS document into a kid -> key map, skipping what can't verify a
+/// token. A malformed key is skipped too (logged): an IdP publishes several, and
+/// one bad entry must not refuse the tokens the others signed.
+fn parse_jwks(json: &str) -> Result<JwksKeys> {
     let doc: JwksDoc = serde_json::from_str(json).context("invalid JWKS JSON")?;
     let mut keys = HashMap::new();
     for k in doc.keys {
-        if k.kty != "RSA" {
-            continue;
+        let Some(kid) = k.kid.clone() else { continue };
+        match k.usable() {
+            Ok(Some(key)) => {
+                keys.insert(kid, Arc::new(key));
+            }
+            Ok(None) => {}
+            Err(e) => crate::log_warn!("skipping malformed JWKS key {kid:?}: {e:#}"),
         }
-        let (Some(kid), Some(n), Some(e)) = (k.kid, k.n, k.e) else {
-            continue;
-        };
-        let key = DecodingKey::from_rsa_components(&n, &e)
-            .with_context(|| format!("bad RSA JWK for kid {kid:?}"))?;
-        keys.insert(kid, Arc::new(key));
     }
     if keys.is_empty() {
-        return Err(anyhow!("JWKS document had no usable RSA keys"));
+        return Err(anyhow!("JWKS document had no usable signing keys (RSA, or EC P-256/P-384, with a kid)"));
     }
     Ok(keys)
 }
 
-async fn fetch_jwks(client: &reqwest::Client, url: &str) -> Result<HashMap<String, Arc<DecodingKey>>> {
-    let json = client
+async fn fetch_jwks(client: &reqwest::Client, url: &str) -> Result<JwksKeys> {
+    let resp = client
         .get(url)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .with_context(|| format!("fetching JWKS from {url}"))?
-        .text()
+        .with_context(|| format!("fetching JWKS from {url}"))?;
+    let json = crate::http_upstream::read_capped(resp, JWKS_MAX_BYTES)
         .await
         .with_context(|| format!("reading JWKS from {url}"))?;
     parse_jwks(&json)
@@ -289,6 +352,9 @@ pub async fn jwks_from_url(url: &str) -> Result<JwtVerifier> {
     crate::crypto::install_provider();
     let client = reqwest::Client::builder()
         .timeout(JWKS_FETCH_TIMEOUT)
+        // No credential to leak here, but these keys decide who is let in: they
+        // come from the configured origin or not at all.
+        .redirect(crate::redirect::same_origin())
         .build()
         .context("building HTTP client for the JWKS fetch")?;
     let keys = fetch_jwks(&client, url).await?;
@@ -317,7 +383,8 @@ pub struct Introspector {
     client_secret: SecretString,
     /// Keyed by a HASH of the token, never the token itself: this map outlives
     /// any single request, and a raw bearer sitting in a long-lived structure
-    /// is a credential waiting to be printed by a future Debug impl.
+    /// is a credential waiting to be printed by a future Debug impl. The value
+    /// is when the verdict stops counting, and the verdict.
     cache: Mutex<HashMap<String, (Instant, bool)>>,
     ttl: Duration,
     fail_open: bool,
@@ -337,7 +404,7 @@ impl Introspector {
             client,
             url: cfg.url.clone(),
             client_id: cfg.client_id.clone(),
-            client_secret: SecretString::from(secrets.expand(&cfg.client_secret).await?),
+            client_secret: secrets.expand(&cfg.client_secret).await?,
             cache: Mutex::new(HashMap::new()),
             ttl: Duration::from_secs(cfg.cache_ttl_s),
             fail_open: cfg.fail_open,
@@ -364,7 +431,11 @@ impl Introspector {
         if !resp.status().is_success() {
             return self.unreachable(&format!("HTTP {}", resp.status()));
         }
-        let body: Value = match resp.json().await {
+        let text = match crate::http_upstream::read_capped(resp, INTROSPECTION_MAX_BYTES).await {
+            Ok(t) => t,
+            Err(e) => return self.unreachable(&format!("unreadable response: {e:#}")),
+        };
+        let body: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(e) => return self.unreachable(&format!("unreadable response: {e}")),
         };
@@ -387,33 +458,38 @@ impl Introspector {
 
     fn cached(&self, key: &str) -> Option<bool> {
         let cache = lock(&self.cache);
-        let (at, active) = cache.get(key)?;
-        (at.elapsed() < self.ttl).then_some(*active)
+        let (until, active) = cache.get(key)?;
+        (Instant::now() < *until).then_some(*active)
     }
 
     fn remember(&self, key: String, active: bool, exp: Option<u64>) {
         // Caching past the token's own expiry buys nothing and keeps a verdict
         // about a dead token alive.
+        let mut keep = self.ttl;
         if let Some(exp) = exp {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if exp <= now {
-                return;
-            }
+            keep = keep.min(Duration::from_secs(exp.saturating_sub(now)));
         }
+        let now = Instant::now();
+        // `checked_add`: a TTL is a config value, and an absurd one would panic.
+        let Some(until) = now.checked_add(keep).filter(|_| !keep.is_zero()) else { return };
         let mut cache = lock(&self.cache);
         // Bounded: a proxy seeing many distinct tokens must not grow forever.
         if cache.len() >= INTROSPECTION_CACHE_MAX {
-            cache.retain(|_, (at, _)| at.elapsed() < self.ttl);
+            cache.retain(|_, (until, _)| now < *until);
             if cache.len() >= INTROSPECTION_CACHE_MAX {
                 cache.clear();
             }
         }
-        cache.insert(key, (Instant::now(), active));
+        cache.insert(key, (until, active));
     }
 }
+
+/// The most read of an introspection reply: a JSON object of claims.
+const INTROSPECTION_MAX_BYTES: usize = 256 * 1024;
 
 /// How many introspection verdicts to hold. Well above any realistic caller
 /// count; the point is that it cannot grow without bound.
@@ -579,8 +655,22 @@ lwIDAQAB
         encode(&header, &claims, &key).unwrap()
     }
 
+    fn b64url(data: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            out.push(A[(n >> 18 & 63) as usize] as char);
+            out.push(A[(n >> 12 & 63) as usize] as char);
+            if c.len() > 1 { out.push(A[(n >> 6 & 63) as usize] as char); }
+            if c.len() > 2 { out.push(A[(n & 63) as usize] as char); }
+        }
+        out
+    }
+
     fn hs() -> JwtVerifier {
-        JwtVerifier::Hs256(SECRET.as_bytes().to_vec())
+        JwtVerifier::Hs256(SECRET.as_bytes().to_vec().into())
     }
 
     fn jwks_doc(kids: &[&str]) -> String {
@@ -608,7 +698,7 @@ lwIDAQAB
     #[tokio::test]
     async fn hs256_rejects_wrong_secret_and_expired() {
         let t = mint_hs(json!({"exp": exp(), "scope": "a"}));
-        assert!(JwtVerifier::Hs256(b"other".to_vec()).scopes(&t, "scope", &none()).await.is_err());
+        assert!(JwtVerifier::Hs256(b"other".to_vec().into()).scopes(&t, "scope", &none()).await.is_err());
         let expired = mint_hs(json!({"exp": 1, "scope": "a"}));
         assert!(hs().scopes(&expired, "scope", &none()).await.is_err());
     }
@@ -662,19 +752,6 @@ lwIDAQAB
     async fn alg_none_token_is_rejected_by_every_verifier() {
         // classic JWT bypass: header {"alg":"none"} with an empty signature. Every
         // verifier pins a concrete algorithm, so this must be rejected outright.
-        fn b64url(data: &[u8]) -> String {
-            const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut out = String::new();
-            for c in data.chunks(3) {
-                let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
-                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-                out.push(A[(n >> 18 & 63) as usize] as char);
-                out.push(A[(n >> 12 & 63) as usize] as char);
-                if c.len() > 1 { out.push(A[(n >> 6 & 63) as usize] as char); }
-                if c.len() > 2 { out.push(A[(n & 63) as usize] as char); }
-            }
-            out
-        }
         let header = b64url(br#"{"alg":"none","typ":"JWT"}"#);
         let payload = b64url(br#"{"exp":4000000000,"scope":"admin"}"#);
         let forged = format!("{header}.{payload}."); // empty signature
@@ -750,5 +827,66 @@ lwIDAQAB
         assert!(v.scopes(&unknown, "scope", &none()).await.is_err());
         let ok = mint_rs(json!({"exp": exp(), "scope": "still.ok"}), Some("key-1"));
         assert_eq!(v.scopes(&ok, "scope", &none()).await.unwrap(), vec!["still.ok"]);
+    }
+
+    #[tokio::test]
+    async fn jwks_accepts_elliptic_curve_keys() {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING as ES256};
+        // Minted per run: no key to keep.
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ES256, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ES256, pkcs8.as_ref(), &rng).unwrap();
+        let point = pair.public_key().as_ref(); // 0x04 || x || y
+        let doc = format!(
+            r#"{{"keys":[{{"kty":"EC","kid":"ec","crv":"P-256","x":"{}","y":"{}"}}]}}"#,
+            b64url(&point[1..33]), b64url(&point[33..65])
+        );
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("ec".into());
+        let t = encode(&header, &json!({"exp": exp(), "scope": "a"}), &EncodingKey::from_ec_der(pkcs8.as_ref())).unwrap();
+        let v = jwks_from_json(&doc).unwrap();
+        assert_eq!(v.scopes(&t, "scope", &none()).await.unwrap(), vec!["a"]);
+        // the same kid on a token of another family is refused before any crypto
+        assert!(v.scopes(&mint_rs(json!({"exp": exp()}), Some("ec")), "scope", &none()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_jwks_key_verifies_only_what_it_is_published_for() {
+        let key = |extra: &str| format!(r#"{{"kty":"RSA","kid":"k","n":"{JWK_N}","e":"{JWK_E}"{extra}}}"#);
+        let doc = |keys: &str| format!(r#"{{"keys":[{keys}]}}"#);
+        let mint = |alg| {
+            let mut h = Header::new(alg);
+            h.kid = Some("k".into());
+            encode(&h, &json!({"exp": exp(), "scope": "a"}), &EncodingKey::from_rsa_pem(PRIV_PEM.as_bytes()).unwrap()).unwrap()
+        };
+        let open = jwks_from_json(&doc(&key(""))).unwrap();
+        for alg in [Algorithm::RS256, Algorithm::RS512, Algorithm::PS256] {
+            assert!(open.scopes(&mint(alg), "scope", &none()).await.is_ok(), "{alg:?}");
+        }
+        let pinned = jwks_from_json(&doc(&key(r#","alg":"RS256""#))).unwrap();
+        assert!(pinned.scopes(&mint(Algorithm::RS256), "scope", &none()).await.is_ok());
+        assert!(pinned.scopes(&mint(Algorithm::RS512), "scope", &none()).await.is_err(), "held to its own alg");
+        // The classic confusion: the public key as an HMAC secret.
+        let mut h = Header::new(Algorithm::HS256);
+        h.kid = Some("k".into());
+        let forged = encode(&h, &json!({"exp": exp(), "scope": "a"}), &EncodingKey::from_secret(PUB_PEM.as_bytes())).unwrap();
+        assert!(open.scopes(&forged, "scope", &none()).await.is_err());
+
+        assert!(jwks_from_json(&doc(&key(r#","use":"enc""#))).is_err(), "an encryption key signs nothing");
+        let beside_a_bad_one = doc(&format!(r#"{{"kty":"RSA","kid":"bad","n":"!!","e":"!!"}},{}"#, key("")));
+        assert!(jwks_from_json(&beside_a_bad_one).unwrap().scopes(&mint(Algorithm::RS256), "scope", &none()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_verdict_expires_with_the_token_not_after_it() {
+        let srv = testserver::spawn(|_, _| Reply::json(r#"{"active":true}"#)).await;
+        let i = introspector(srv.url(), 3600, false).await;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        i.active("t", Some(now + 2)).await.unwrap();
+        i.active("t", Some(now + 2)).await.unwrap();
+        assert_eq!(srv.hits(), 1, "cached while the token lives");
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        i.active("t", Some(now + 2)).await.unwrap();
+        assert_eq!(srv.hits(), 2, "an hour's TTL does not outlive a two-second token");
     }
 }

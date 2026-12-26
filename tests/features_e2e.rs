@@ -30,6 +30,18 @@ fn composite_threads_one_steps_output_into_the_next() {
 
 #[cfg(unix)]
 #[test]
+fn call_exits_by_the_tools_own_verdict_and_prints_the_whole_result_as_json() {
+    let call = |id: &str, args: &[&str]| run(&[&["call", "--config", "tests/fixtures/e2e-fake.yaml", id], args].concat());
+    let (out, _, ok) = call("fake.whoami", &["--json"]);
+    let r: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(ok && r["isError"] == false && r["content"][0]["text"].is_string(), "{out}");
+    let (out, _, ok) = call("fake.product_then_bad_price", &["--json"]);
+    let r: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(!ok && r["isError"] == true, "a failed composite is a failed command: {out}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_failed_composite_says_which_steps_already_took_effect() {
     // Step 1 writes, step 2 is refused. "failed at step price" alone invites a
     // re-run that creates a second product; the report must name the committed
@@ -150,11 +162,11 @@ overlays:
 fn a_dead_mcp_upstream_is_an_iserror_result_not_a_protocol_error() {
     // The subprocess exits on its first tools/call. A spec upstream's transport
     // failure was always an isError result; an MCP upstream's used to escape as
-    // a JSON-RPC protocol error (non-zero exit here). Both must now be a result
-    // the agent can act on, carrying the write-safety guidance.
+    // a JSON-RPC protocol error (nothing on stdout here). Both must now be a
+    // result the agent can act on, carrying the write-safety guidance.
     let (out, stderr, ok) =
         run(&["call", "--config", "tests/fixtures/e2e-dying.yaml", "dying.boom", "--args", "{}"]);
-    assert!(ok, "a dead upstream must not be a protocol error: {stderr}");
+    assert!(!ok && !stderr.contains("Error:"), "a printed result, and a failed one: {stderr}");
     assert!(out.contains("UPSTREAM_ERROR") && out.contains("dying.boom"), "{out}");
     assert!(out.contains("may or may not have completed"), "write-safety guidance missing: {out}");
 }

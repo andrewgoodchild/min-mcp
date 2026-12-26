@@ -147,7 +147,7 @@ pub struct Executor {
     /// runtime headers a spec omits — e.g. Notion's `Notion-Version` — which the
     /// "From REST to MCP" study (arXiv:2507.16044) found caused 47% of real
     /// API-wrapping failures.
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, SecretString)>,
     /// How response bodies are serialized back to the agent.
     result_format: ResultFormat,
 }
@@ -159,7 +159,7 @@ pub struct Executor {
 pub async fn resolve_headers(
     headers: &std::collections::HashMap<String, String>,
     secrets: &Secrets,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, SecretString)>> {
     const RESERVED: [&str; 3] = ["authorization", "accept", "user-agent"];
     let mut out = Vec::with_capacity(headers.len());
     for (k, v) in headers {
@@ -176,7 +176,7 @@ impl Executor {
         base_url: &str,
         api_key: SecretString,
         accept: Option<String>,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, SecretString)>,
         result_format: ResultFormat,
     ) -> Result<Self> {
         // Same 120s transport ceiling the MCP clients have — a spec upstream
@@ -211,7 +211,7 @@ impl Executor {
         path_params: &Value,
         query_params: &Value,
         body: &Value,
-        extra_headers: &[(String, String)],
+        extra_headers: &[(String, SecretString)],
         deadline: Option<std::time::Duration>,
     ) -> Result<Value> {
         // fill {placeholders}. Path param values are agent-controlled, so they
@@ -220,7 +220,9 @@ impl Executor {
         // the upstream host, bypassing the tool boundary and scope filtering.
         let mut path = op.path.clone();
         if let Some(pp) = path_params.as_object() {
-            for (k, v) in pp {
+            // A null is a missing value, not the text "null": left out, its
+            // placeholder survives and is reported below.
+            for (k, v) in pp.iter().filter(|(_, v)| !v.is_null()) {
                 let val = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
                 path = path.replace(&format!("{{{k}}}"), &encode_path_segment(&val));
             }
@@ -230,7 +232,10 @@ impl Executor {
             return Ok(json!({"error": format!("missing path parameter {missing:?} for {}", op.op_id)}));
         }
 
-        let url = format!("{}{}", self.base_url, path);
+        // `base_url` has no trailing slash, and a path must start with one; a
+        // spec that forgets would otherwise run the two together (`…/v1users`).
+        let sep = if path.starts_with('/') { "" } else { "/" };
+        let url = format!("{}{sep}{}", self.base_url, path);
         let mut req = self
             .client
             .request(reqwest::Method::from_bytes(op.method.to_uppercase().as_bytes())?, &url);
@@ -239,15 +244,15 @@ impl Executor {
         // — including the reserved User-Agent/Authorization/Accept — instead of being
         // sent as a second, duplicate header (reqwest's `.header()` appends, and two
         // conflicting Authorization headers is exactly the ambiguity to avoid).
-        let mut merged: Vec<(String, String)> = vec![("user-agent".into(), "min-mcp".into())];
+        let mut merged: Vec<(String, SecretString)> = vec![("user-agent".into(), "min-mcp".into())];
         // Only send Authorization when we actually have a key — a no-auth public API
         // (auth_env unset/empty) must not receive an empty `Bearer `, which many
         // servers reject with a 4xx/5xx.
         if !self.api_key.expose_secret().is_empty() {
-            merged.push(("authorization".into(), format!("Bearer {}", self.api_key.expose_secret())));
+            merged.push(("authorization".into(), format!("Bearer {}", self.api_key.expose_secret()).into()));
         }
         if let Some(accept) = &self.accept {
-            merged.push(("accept".into(), accept.clone()));
+            merged.push(("accept".into(), accept.clone().into()));
         }
         merged.extend(self.headers.iter().cloned());
         for (k, v) in extra_headers {
@@ -255,7 +260,7 @@ impl Executor {
             merged.push((k.clone(), v.clone()));
         }
         for (k, v) in &merged {
-            req = req.header(k, v);
+            req = req.header(k, v.expose_secret());
         }
 
         // query params — serialized per each parameter's OpenAPI style/explode
@@ -288,24 +293,35 @@ impl Executor {
         if let Some(d) = deadline {
             req = req.timeout(d); // overlay timeout_s: tighter than the 120s default
         }
+        // Spec-path transport issues surface as error envelopes (not Err), so the
+        // timeout does too — worded for the agent. The deadline covers the body
+        // as well as the headers, so it can expire at either point.
+        let timed_out = || {
+            json!({"error": format!(
+                "TIMEOUT after {}s: {}",
+                deadline.unwrap_or_default().as_secs(),
+                crate::upstream::TIMEOUT_GUIDANCE
+            )})
+        };
         let resp = match req.send().await {
             Ok(r) => r,
-            Err(e) if deadline.is_some() && e.is_timeout() => {
-                // Spec-path transport issues surface as error envelopes (not
-                // Err), so the timeout does too — worded for the agent.
-                return Ok(json!({"error": format!(
-                    "TIMEOUT after {}s: {}",
-                    deadline.unwrap_or_default().as_secs(),
-                    crate::upstream::TIMEOUT_GUIDANCE
-                )}));
-            }
+            Err(e) if deadline.is_some() && e.is_timeout() => return Ok(timed_out()),
             // `{:#}` keeps the cause, e.g. why a redirect was refused.
             Err(e) => return Ok(json!({"error": format!("transport error: {:#}", anyhow::Error::from(e))})),
         };
         let status = resp.status().as_u16();
         let text = match crate::http_upstream::read_capped(resp, crate::http_upstream::MAX_RESPONSE_BYTES).await {
             Ok(t) => t,
-            Err(e) => return Ok(json!({"error": format!("upstream response unreadable: {e:#}"), "status": status})),
+            Err(e) if deadline.is_some() && crate::http_upstream::is_timeout(&e) => return Ok(timed_out()),
+            // The status is in the text, not the `status` field: that field means
+            // "the upstream answered", and a composite would take a write whose
+            // reply was lost for one that is safe to re-run.
+            Err(e) => {
+                return Ok(json!({"error": format!(
+                    "upstream response unreadable (HTTP {status}): {e:#}. {}",
+                    crate::upstream::TIMEOUT_GUIDANCE
+                )}))
+            }
         };
         let (body_out, truncated) = format_body(&text, self.result_format);
         Ok(json!({"status": status, "body": body_out, "truncated": truncated}))
@@ -331,7 +347,12 @@ mod tests {
         h.insert("Notion-Version".to_string(), "${MINMCP_TEST_HDR}".to_string());
         h.insert("X-Static".to_string(), "literal".to_string());
         h.insert("Authorization".to_string(), "Bearer nope".to_string()); // reserved -> dropped
-        let mut got = resolve_headers(&h, &secrets).await.unwrap();
+        let mut got: Vec<(String, String)> = resolve_headers(&h, &secrets)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (k, v.expose_secret().to_string()))
+            .collect();
         got.sort();
         assert_eq!(got, vec![
             ("Notion-Version".to_string(), "2022-06-28".to_string()),
@@ -480,5 +501,35 @@ mod tests {
         let (out, truncated) = format_body(&big, ResultFormat::Json);
         assert!(truncated);
         assert!(out.is_string());
+    }
+
+    async fn call_at(base: &str, path: &str, args: Value, deadline: Option<std::time::Duration>) -> Value {
+        crate::crypto::install_provider();
+        let spec = Spec::from_value(json!({"paths": {path: {"get": {"operationId": "Op"}}}})).unwrap();
+        let ex = Executor::new(base, String::new().into(), None, vec![], ResultFormat::Raw).unwrap();
+        ex.execute(&spec, spec.get("Op").unwrap(), &args["path_params"], &json!({}), &Value::Null, &[], deadline).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_null_path_param_is_missing_and_a_bare_path_gets_its_slash() {
+        let srv = crate::testserver::spawn(|_, _| crate::testserver::Reply::json("{}")).await;
+        let base = format!("{}v1", srv.url());
+        let r = call_at(&base, "/w/{id}", json!({"path_params": {"id": null}}), None).await;
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("id")), "{r}");
+        assert_eq!(srv.hits(), 0, "nothing is sent to /w/null");
+        call_at(&base, "users", json!({}), None).await;
+        assert_eq!(srv.seen()[0].path, "/v1/users");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_never_finishes_is_a_timeout_and_a_lost_one_is_in_doubt() {
+        let slow = crate::testserver::cut_short("200 OK\r\nContent-Length: 99", "{", std::time::Duration::from_secs(5));
+        let r = call_at(&slow, "/x", json!({}), Some(std::time::Duration::from_millis(300))).await;
+        assert!(r["error"].as_str().is_some_and(|e| e.starts_with("TIMEOUT")), "{r}");
+
+        let cut = crate::testserver::cut_short("200 OK\r\nContent-Length: 99", "{", std::time::Duration::ZERO);
+        let r = call_at(&cut, "/x", json!({}), None).await;
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("may or may not have")), "{r}");
+        assert!(r.get("status").is_none(), "no status, or a composite takes the write for one that is safe to repeat: {r}");
     }
 }

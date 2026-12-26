@@ -109,11 +109,14 @@ impl ServerHandler for MinMcpServer {
             }
         }
         info.server_info = Implementation::new("min-mcp", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(
-            "Minified MCP surface. Use search_tools to find a tool, get_tool_details for its \
-             schema, then call_tool to run it."
-                .to_string(),
-        );
+        // Passthrough has no meta-tools: every tool is already in tools/list.
+        if !self.surface.is_passthrough() {
+            info.instructions = Some(
+                "Minified MCP surface. Use search_tools to find a tool, get_tool_details for its \
+                 schema, then call_tool to run it."
+                    .to_string(),
+            );
+        }
         info
     }
 
@@ -558,11 +561,13 @@ impl HttpIdentity {
 ///   legitimate and the old validator accepted it.
 /// - **Both spellings of the IPv6 loopback**, since rmcp normalises brackets
 ///   away but does not expand `::1` to its long form.
-/// - **`null`**, the opaque origin a sandboxed iframe or `file://` page sends.
-///   An ABSENT Origin needs no entry: rmcp allows it, as the old validator did,
-///   because non-browser clients (agents, curl, the SDKs) never send one.
+/// - **Not `null`**, the opaque origin of a sandboxed iframe or `file://` page:
+///   any website can open such an iframe, so allowing it lets every page the
+///   user visits past this check. `http.allowed_origins` can add it back.
+///
+/// An ABSENT Origin needs no entry: rmcp allows it, because non-browser clients
+/// (agents, curl, the SDKs) never send one.
 const LOOPBACK_ORIGINS: &[&str] = &[
-    "null",
     "http://localhost",
     "https://localhost",
     "http://localhost.",
@@ -649,6 +654,11 @@ pub async fn serve_http(
     if remote {
         if identity.enforced() {
             crate::log_info!("serving HTTP on non-loopback {local}; every request must authenticate");
+        } else if mutual_tls {
+            crate::log_warn!(
+                "serving HTTP on non-loopback {local}: a client certificate is required, but requests \
+                 carry no identity of their own, so every certificate holder is the process caller"
+            );
         } else {
             crate::log_warn!("serving HTTP on non-loopback {local} with NO inbound authentication (--allow-remote)");
         }
@@ -665,7 +675,11 @@ pub async fn serve_http(
     // An EMPTY allow-list means rmcp allows every origin, which is how the
     // check is switched off for the identity-enforced remote case (see the doc
     // comment above for why that case is exempt).
-    .with_allowed_origins(if check_origin { LOOPBACK_ORIGINS.to_vec() } else { Vec::new() })
+    .with_allowed_origins(if check_origin {
+        LOOPBACK_ORIGINS.iter().map(|o| o.to_string()).chain(http_cfg.allowed_origins.iter().cloned()).collect()
+    } else {
+        Vec::new()
+    })
     // rmcp enforces the body cap itself while it streams the POST body, and it
     // has its OWN default (4 MiB). Handing it the configured value is what makes
     // `max_body_bytes` real at every size — left at the default, anything above
@@ -704,11 +718,30 @@ pub async fn serve_http(
     }
     eprintln!("min-mcp: Streamable HTTP (rmcp) listening on {scheme}://{local}/");
 
+    // Connections, bounded if configured: the permit is taken BEFORE the accept,
+    // so past the cap clients wait in the kernel's backlog and cost no descriptor.
+    let slots = limits.max_connections.map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
+    // Told once, when the process is asked to stop. Every connection holds a
+    // receiver, so `closed()` resolves when the last of them has finished.
+    let (stopping, stopped) = tokio::sync::watch::channel(false);
+    let mut signal = std::pin::pin!(stop_signal());
+
     loop {
         // A transient accept failure (EMFILE, a reset mid-handshake) must not
         // take the whole server down; log it and keep accepting, with a short
         // pause so a persistent condition can't spin the loop.
-        let (tcp, peer) = match listener.accept().await {
+        let accepted = async {
+            let slot = match &slots {
+                Some(s) => s.clone().acquire_owned().await.ok(),
+                None => None,
+            };
+            (listener.accept().await, slot)
+        };
+        let (accepted, slot) = tokio::select! {
+            a = accepted => a,
+            () = &mut signal => break,
+        };
+        let (tcp, peer) = match accepted {
             Ok(conn) => conn,
             Err(e) => {
                 crate::log_warn!("accepting connection failed: {e}; continuing");
@@ -776,7 +809,9 @@ pub async fn serve_http(
         // timeout covers the handshake, which it cannot. A long-lived SSE stream
         // is unaffected: the deadline is on reading a request head, not on
         // writing a response (verified — a GET stream held well past it).
+        let stop = stopped.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let conn = || {
                 let mut b = http1::Builder::new();
                 b.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
@@ -785,7 +820,8 @@ pub async fn serve_http(
             match tls {
                 None => {
                     let _ = conn_origin.set(format!("peer:{}", peer.ip()));
-                    let _ = conn().serve_connection(TokioIo::new(tcp), guarded).await;
+                    let c = conn().serve_connection(TokioIo::new(tcp), guarded);
+                    until_stopped(c, stop, |c| c.graceful_shutdown()).await;
                 }
                 Some(tls) => match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
                     Ok(Ok(stream)) => {
@@ -795,7 +831,8 @@ pub async fn serve_http(
                         let who = client_fingerprint(stream.get_ref().1)
                             .unwrap_or_else(|| format!("peer:{}", peer.ip()));
                         let _ = conn_origin.set(who);
-                        let _ = conn().serve_connection(TokioIo::new(stream), guarded).await;
+                        let c = conn().serve_connection(TokioIo::new(stream), guarded);
+                        until_stopped(c, stop, |c| c.graceful_shutdown()).await;
                     }
                     // Includes a client that presented no certificate, or one
                     // that did not chain to the configured CA, under mutual TLS.
@@ -805,6 +842,65 @@ pub async fn serve_http(
             }
         });
     }
+
+    // Stop accepting, let calls in flight finish, then leave. Dropping them would
+    // tell a client nothing about a write that may already have committed.
+    drop(listener);
+    drop(stopped);
+    let _ = stopping.send(true);
+    crate::log_info!("stopping: finishing requests in flight (up to {SHUTDOWN_GRACE:?})");
+    tokio::select! {
+        () = stopping.closed() => {}
+        () = tokio::time::sleep(SHUTDOWN_GRACE) => {
+            crate::log_warn!("{} connection(s) still open after {SHUTDOWN_GRACE:?}; closing them", stopping.receiver_count());
+        }
+        () = stop_signal() => crate::log_warn!("asked to stop again; closing connections now"),
+    }
+    Ok(())
+}
+
+/// How long a stopping server waits for requests in flight. Inside the 30 s
+/// Kubernetes allows between SIGTERM and SIGKILL. A client holding an idle event
+/// stream open keeps its connection for all of it, which is the usual case.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM from a
+/// container runtime or service manager.
+async fn stop_signal() {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await; // no handler: never, not now
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                () = interrupt => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    interrupt.await
+}
+
+/// Drive one connection to its end, asking it to finish up (`close`: answer what
+/// it has, take no more) once the server is stopping.
+async fn until_stopped<C: std::future::Future>(
+    conn: C,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    close: impl FnOnce(std::pin::Pin<&mut C>),
+) {
+    let mut conn = std::pin::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => return,
+        _ = stop.wait_for(|s| *s) => {}
+    }
+    close(conn.as_mut());
+    let _ = conn.await;
+    drop(stop); // held to here: it is what the server counts
 }
 
 /// A stable per-client key from the leaf client certificate: `cert:<sha256 hex,
@@ -904,7 +1000,7 @@ mod tests {
 
     fn identity(verifier: bool, trusted: bool, allow_anonymous: bool) -> HttpIdentity {
         HttpIdentity {
-            verifier: verifier.then(|| Arc::new(JwtVerifier::Hs256(SECRET.as_bytes().to_vec()))),
+            verifier: verifier.then(|| Arc::new(JwtVerifier::Hs256(SECRET.as_bytes().to_vec().into()))),
             introspector: None,
             checks: ClaimChecks::default(),
             scope_claim: "scope".into(),
@@ -954,7 +1050,7 @@ mod tests {
             "jwt_secret: test-secret\nprotected_resource:\n  resource: https://mcp.example.com/mcp\n  authorization_servers: [https://idp.example.com]\n",
         )
         .unwrap();
-        let id = HttpIdentity::from_auth(&auth, Some(Arc::new(JwtVerifier::Hs256(SECRET.as_bytes().to_vec()))), None);
+        let id = HttpIdentity::from_auth(&auth, Some(Arc::new(JwtVerifier::Hs256(SECRET.as_bytes().to_vec().into()))), None);
         let process = Arc::new(Caller::default());
         let want = r#"resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp""#;
 

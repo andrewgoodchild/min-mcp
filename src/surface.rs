@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Map, Value};
 
 use crate::backend::{Backend, SpecBackend};
@@ -70,7 +71,6 @@ pub(crate) fn call_arguments(raw: Option<&Value>) -> Option<Value> {
     let v = raw.filter(|v| !v.is_null()).cloned().unwrap_or(json!({}));
     v.is_object().then_some(v)
 }
-use cache::READ_CACHE_MAX_ENTRIES;
 use generators::{fnv1a, resolve_generators, tool_fingerprint};
 use ids::sanitize_name;
 use minify::{budget_truncate, minify_schema, minify_schema_hard, prune_below_depth, truncate_in_place};
@@ -111,10 +111,16 @@ pub struct Surface {
     /// for read-only tools when `read_cache_ttl_s` > 0. Response shaping and
     /// projection re-run per call on a clone, so a cache hit honors THIS call's
     /// `fields`. Bounded by `READ_CACHE_MAX_ENTRIES`.
+    /// The arguments are kept as a digest: an injected secret is among them.
     read_cache: Mutex<HashMap<(String, String), (std::time::Instant, Value)>>,
-    /// resource URI -> owning upstream index, learned from `resources/list`
-    /// merges (refreshed on a read miss).
-    resource_origin: Mutex<HashMap<String, usize>>,
+    /// upstream index -> how many times its cached reads have been dropped. A
+    /// read notes the count before it goes out and is cached only if it still
+    /// holds, so one that raced a write can't put the old answer back.
+    /// Lock order: `read_cache` first.
+    cache_epoch: Mutex<HashMap<usize, u64>>,
+    /// resource URI -> the upstreams that list it, in listing order. Learned
+    /// from `resources/list` merges (refreshed on a read miss).
+    resource_origin: Mutex<HashMap<String, Vec<usize>>>,
     /// tool_id -> circuit-breaker state, for tools whose overlay sets `breaker:`.
     breakers: Mutex<HashMap<String, breaker::BreakerState>>,
     /// Token buckets for `rate_limits` and overlay `rate_limit`.
@@ -166,7 +172,7 @@ impl Surface {
                 } else if ucfg.is_http() {
                     Backend::Http(HttpUpstream::connect(ucfg, &secrets).await?)
                 } else {
-                    Backend::Mcp(Upstream::spawn(ucfg).await?)
+                    Backend::Mcp(Upstream::spawn(ucfg, &secrets).await?)
                 };
                 let (listed, ttl) = up.list_tools_ttl(backend_idx).await?;
                 Ok((up, listed, ttl))
@@ -214,11 +220,11 @@ impl Surface {
         let (log_chain, args_key) = match (&config.log_hmac_key, &log) {
             (Some(key_ref), Some(_)) => {
                 let key = secrets.expand(key_ref).await.context("resolving log_hmac_key")?;
-                let mut chain = crate::audit_chain::Chain::new(&key);
+                let mut chain = crate::audit_chain::Chain::new(key.expose_secret());
                 if let Some(path) = config.log_file.as_deref().filter(|p| *p != "stderr") {
                     chain.resume_from(path)?;
                 }
-                (Some(Mutex::new(chain)), Some(crate::audit_chain::ArgsKey::new(&key)))
+                (Some(Mutex::new(chain)), Some(crate::audit_chain::ArgsKey::new(key.expose_secret())))
             }
             (Some(_), None) => {
                 anyhow::bail!("log_hmac_key is set but log_file is not — there is no audit stream to sign")
@@ -246,6 +252,7 @@ impl Surface {
             log_chain,
             args_key,
             read_cache: Mutex::new(HashMap::new()),
+            cache_epoch: Mutex::new(HashMap::new()),
             resource_origin: Mutex::new(HashMap::new()),
             breakers: Mutex::new(HashMap::new()),
             limits: ratelimit::Buckets::default(),
@@ -284,7 +291,7 @@ impl Surface {
         // Tool poisoning: a description written to steer the MODEL rather than
         // inform a reader. The linter reports these; this is where the server
         // decides whether to serve them. Cheap enough to run every start —
-        // the rules read name and description, and resolve no schemas.
+        // the rules read the listing as it stands, and resolve no schemas.
         use crate::config::PoisoningPolicy;
         if self.config.poisoning_policy != PoisoningPolicy::Off {
             let poisoned = Self::poisoned_in(cat);
@@ -328,22 +335,27 @@ impl Surface {
     /// `anonymous`), the event kind, and the event's own fields.
     fn log_event(&self, caller: &Caller, event: &str, fields: Value) {
         let Some(sink) = &self.log else { return };
+        // Held until the line is written: a line's place in the chain has to be
+        // its place in the file, or verification reads the swap as tampering.
+        let mut chain = self.log_chain.as_ref().map(lock);
         let mut line = json!({"ts_ms": generators::epoch_millis(), "event": event, "caller": caller.label()});
         if let (Some(obj), Some(extra)) = (line.as_object_mut(), fields.as_object()) {
             for (k, v) in extra {
                 obj.insert(k.clone(), v.clone());
             }
         }
-        if let Some(chain) = &self.log_chain {
-            lock(chain).stamp(&mut line);
+        if let Some(chain) = &mut chain {
+            chain.stamp(&mut line);
         }
-        match sink {
-            AuditSink::File(f) => {
-                use std::io::Write;
-                let mut f = lock(f);
-                let _ = writeln!(f, "{line}");
-            }
-            AuditSink::Stderr => eprintln!("{line}"),
+        // One write per line, so nothing sharing the sink lands inside it.
+        use std::io::Write;
+        let line = format!("{line}\n");
+        let written = match sink {
+            AuditSink::File(f) => lock(f).write_all(line.as_bytes()),
+            AuditSink::Stderr => std::io::stderr().lock().write_all(line.as_bytes()),
+        };
+        if let Err(e) = written {
+            crate::log_error!("audit line lost ({event}): {e}");
         }
     }
 
@@ -673,24 +685,18 @@ impl Surface {
         // k=0 used to yield "no matches", which reads as a search failure; treat
         // it as "the default", like an omitted k.
         let k = if k == 0 { DEFAULT_SEARCH_K } else { k };
-        // over-fetch so scope filtering can't starve the result list
-        // (saturating: k is client-controlled, must not overflow)
-        let hits = self.cat().index.search(query, k.saturating_mul(3));
+        // Scopes are applied inside the search, before it cuts to k: a caller who
+        // may see one tool in a thousand still finds it.
+        let hits = self.cat().index.search_where(query, k, |id| self.allowed(caller, id));
         let mut lines: Vec<String> = Vec::new();
         let mut served: Vec<String> = Vec::new();
         for (id, _) in hits {
-            if !self.allowed(caller, &id) {
-                continue; // invisible, not forbidden
-            }
             // upstream tool or composite workflow (both indexed)
             if let Some(desc) = self.describe(&id) {
                 let mut summary = desc.lines().next().unwrap_or("").to_string();
                 truncate_in_place(&mut summary, 110);
                 lines.push(format!("{id} — {summary}"));
                 served.push(id);
-            }
-            if lines.len() >= k {
-                break;
             }
         }
         if lines.is_empty() {
@@ -810,7 +816,7 @@ impl Surface {
     ) -> Result<Value> {
         if let Some(&i) = self.workflow_by_id.get(id).filter(|_| self.may_call(caller, id)) {
             let wf = &self.config.workflows[i];
-            return self.execute_workflow(caller, wf, args, meta).await;
+            return self.execute_workflow(caller, wf, args, fields, meta).await;
         }
         self.dispatch(caller, id, args, fields, meta).await
     }

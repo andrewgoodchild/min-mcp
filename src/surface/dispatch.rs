@@ -12,6 +12,21 @@ fn not_sent(result: Value) -> Result<(Value, Reach)> {
     Ok((result, Reach::NotSent))
 }
 
+/// An overlay's `headers` for one request, its generators resolved against that
+/// request's arguments. `{{hash}}` is only worth serializing them for when a
+/// header uses it.
+fn request_headers(templates: &[(String, SecretString)], args: &Value) -> Vec<(String, SecretString)> {
+    let args_hash = if templates.iter().any(|(_, v)| v.expose_secret().contains("{{hash}}")) {
+        // canonical (key-order-insensitive), matching the cache key: a retry
+        // that reorders JSON keys must produce the SAME idempotency key, or the
+        // upstream's dedup never fires
+        format!("{:016x}", fnv1a(&cache::canonical_args(args)))
+    } else {
+        String::new()
+    };
+    templates.iter().map(|(k, v)| (k.clone(), resolve_generators(v.expose_secret(), &args_hash).into())).collect()
+}
+
 impl Surface {
     /// `meta` is the client's request `_meta`, as [`crate::modern::forward_meta`]
     /// left it, for the upstream call made on the client's behalf.
@@ -112,20 +127,8 @@ impl Surface {
         // for THIS call. `{{hash}}` = an idempotency key derived from the request
         // (identical args → identical key, so an agent retry is de-duplicated); it's
         // only worth serializing+hashing the request when a header actually uses it.
-        let extra_headers: Vec<(String, String)> = match cat.tool_headers.get(tool_id) {
-            Some(hs) => {
-                let args_hash = if hs.iter().any(|(_, v)| v.contains("{{hash}}")) {
-                    // canonical (key-order-insensitive), matching the cache key:
-                    // a retry that reorders JSON keys must produce the SAME
-                    // idempotency key, or the upstream's dedup never fires
-                    format!("{:016x}", fnv1a(&cache::canonical_args(&arguments)))
-                } else {
-                    String::new()
-                };
-                hs.iter().map(|(k, v)| (k.clone(), resolve_generators(v, &args_hash))).collect()
-            }
-            None => Vec::new(),
-        };
+        let header_templates: &[(String, SecretString)] = cat.tool_headers.get(tool_id).map_or(&[], Vec::as_slice);
+        let extra_headers = request_headers(header_templates, &arguments);
         // User-supplied fields: inject the authoritative value the agent can't see
         // or fabricate (it was stripped from the schema; source is env/file/vault).
         // Runs before pre-flight so the injected value satisfies the schema; an
@@ -172,7 +175,7 @@ impl Surface {
         // on it has no business being cached.
         let cacheable = self.cache_allowed(tool_id, read_only);
         let cache_key =
-            cacheable.then(|| (tool_id.to_string(), cache::canonical_args(&arguments)));
+            cacheable.then(|| (tool_id.to_string(), cache::args_digest(&arguments)));
         let ttl = std::time::Duration::from_secs(self.config.read_cache_ttl_s);
         // A call is a "read" for coherence purposes if the upstream says so or
         // an overlay opted it into the cache; anything else is assumed to write.
@@ -182,6 +185,8 @@ impl Surface {
             cache.get(k).filter(|(at, _)| at.elapsed() < ttl).map(|(_, v)| v.clone())
         });
         let from_cache = cached.is_some();
+        let epoch = self.cache_epoch(idx); // before the read goes out
+        let mut _bust = None;
         let mut was_probe = false;
         let mut reach = Reach::Answered;
         let mut result = match cached {
@@ -209,6 +214,12 @@ impl Surface {
                         breaker::Decision::Allow { probe } => was_probe = probe,
                     }
                 }
+                // Write-through invalidation: a non-read call may have changed the
+                // state this upstream's cached reads reflect — bust them all once
+                // it is over, even on an error result (a timeout can land after
+                // the write committed). Single-proxy coherence only; external
+                // writers are what the TTL is for.
+                _bust = (!is_read).then(|| cache::BustOnDrop(self, idx));
                 // The deadline is applied INSIDE each backend so a stdio write
                 // is never cancelled mid-frame. Clone the arguments only when
                 // pagination will reuse them.
@@ -286,7 +297,7 @@ impl Surface {
             if let Some(p) = paginate {
                 if !is_error {
                     let (merged, partial) = self
-                        .paginate(caller, idx, &original_name, arguments, &extra_headers, meta, result, p, deadline)
+                        .paginate(caller, idx, &original_name, arguments, header_templates, meta, result, p, deadline)
                         .await?;
                     result = merged;
                     partial_pages = partial;
@@ -301,24 +312,9 @@ impl Surface {
                 if let Some(k) = cache_key {
                     const CACHE_ENTRY_MAX_BYTES: usize = 262_144;
                     if json_len(&result) <= CACHE_ENTRY_MAX_BYTES {
-                        let mut cache = lock(&self.read_cache);
-                        if cache.len() >= READ_CACHE_MAX_ENTRIES {
-                            // bounded: drop expired first; if still full, start fresh
-                            cache.retain(|_, (at, _)| at.elapsed() < ttl);
-                            if cache.len() >= READ_CACHE_MAX_ENTRIES {
-                                cache.clear();
-                            }
-                        }
-                        cache.insert(k, (Instant::now(), result.clone()));
+                        self.cache_read(k, idx, epoch, &result);
                     }
                 }
-            }
-            // Write-through invalidation: a non-read call may have changed the
-            // state this upstream's cached reads reflect — bust them all, even
-            // on an error result (a timeout can land after the write committed).
-            // Single-proxy coherence only; external writers are what the TTL is for.
-            if !is_read {
-                self.bust_upstream_cache(idx);
             }
         }
         // Response shaping, on the payload before hints: the overlay's declarative
@@ -514,8 +510,11 @@ impl Surface {
 
     /// Follow a paginated list: from `first`, read the next cursor, re-call with it
     /// written into the request, and concatenate items — up to `max_pages`. Returns
-    /// `first` with its item array replaced by the concatenation (and any `more`
-    /// gate set false), so downstream shaping sees one complete result.
+    /// `first` with its item array replaced by the concatenation, and whether the
+    /// list is known to be incomplete. The `more` gate and the cursor are made to
+    /// describe the merged list, not page 1: a complete one has neither, and one
+    /// that was cut short says there is more and where to carry on from. Each page
+    /// is its own request, so its headers are resolved from `templates` afresh.
     #[allow(clippy::too_many_arguments)] // internal call-path plumbing, one caller
     async fn paginate(
         &self,
@@ -523,7 +522,7 @@ impl Surface {
         idx: usize,
         name: &str,
         mut args: Value,
-        headers: &[(String, String)],
+        templates: &[(String, SecretString)],
         meta: Option<&Map<String, Value>>,
         first: Value,
         p: &crate::config::Paginate,
@@ -536,8 +535,9 @@ impl Surface {
         let mut items = page_items(&payload);
         let mut pages = 1usize;
         let mut prev_cursor: Option<Value> = None;
-        let mut partial_error = false;
-        while pages < p.max_pages {
+        // Why the list is incomplete, if it is, and the cursor to resume from.
+        let mut stopped: Option<(String, Value)> = None;
+        loop {
             // gate on `more` if configured
             if let Some(mf) = &p.more {
                 if get_path(&payload, mf).and_then(Value::as_bool) != Some(true) {
@@ -553,28 +553,30 @@ impl Surface {
             // that ignores it): if the cursor didn't move, stop rather than re-fetch
             // the same page in a loop up to max_pages.
             if prev_cursor.as_ref() == Some(&cursor) {
+                stopped = Some(("because the upstream's cursor stopped advancing".into(), cursor));
+                break;
+            }
+            if pages >= p.max_pages {
+                stopped = Some((format!("at the configured max_pages ({})", p.max_pages), cursor));
                 break;
             }
             prev_cursor = Some(cursor.clone());
-            crate::project::set(&mut args, &p.into, cursor);
+            crate::project::set(&mut args, &p.into, cursor.clone());
+            let headers = request_headers(templates, &args);
             // A follow-up failure — isError, timeout, or transport — must NOT
             // discard the pages already fetched: every failure shape stops
             // pagination and surfaces on the merged (partial) result instead.
             let paged = {
                 let _slot = self.upstream_slot().await;
-                self.upstreams[idx].call_tool(name, args.clone(), headers, meta, deadline).await
+                self.upstreams[idx].call_tool(name, args.clone(), &headers, meta, deadline).await
             };
             let next = match paged {
-                Ok(n) => n,
-                Err(_) => {
-                    partial_error = true;
+                Ok(n) if !n.get("isError").and_then(Value::as_bool).unwrap_or(false) => n,
+                _ => {
+                    stopped = Some(("on an upstream error or timeout".into(), cursor));
                     break;
                 }
             };
-            if next.get("isError").and_then(Value::as_bool).unwrap_or(false) {
-                partial_error = true; // don't swallow it — flagged on the merged result
-                break;
-            }
             let next_payload = result_payload(&next, from_spec);
             let page = page_items(&next_payload);
             if page.is_empty() {
@@ -589,23 +591,33 @@ impl Surface {
         let mut merged = first;
         let items_path = p.items.clone();
         let more_path = p.more.clone();
+        // A cursor read off the last item (`data[last].id`) is part of the list,
+        // and right for the merged one as it stands.
+        let own_cursor = !p.cursor.contains('[') && !p.cursor.starts_with(&format!("{}.", p.items));
         transform_result(&mut merged, from_spec, |payload| {
             crate::project::set(payload, &items_path, Value::Array(items.clone()));
             if let Some(mf) = &more_path {
-                crate::project::set(payload, mf, Value::Bool(false));
+                crate::project::set(payload, mf, Value::Bool(stopped.is_some()));
+            }
+            if own_cursor && get_path(payload, &p.cursor).is_some() {
+                let resume = stopped.as_ref().map_or(Value::Null, |(_, c)| c.clone());
+                crate::project::set(payload, &p.cursor, resume);
             }
         });
-        // A mid-pagination upstream error is surfaced, not swallowed — the agent must
-        // know the concatenated list may be incomplete.
-        if partial_error {
+        // Said in words as well: `fields` or the overlay may drop the gate and the
+        // cursor, and a short list that looks whole gets reported as the answer.
+        if let Some((why, cursor)) = &stopped {
             if let Some(blocks) = merged.get_mut("content").and_then(Value::as_array_mut) {
                 blocks.push(json!({"type": "text", "text": format!(
-                    "PAGINATION: stopped after {pages} page(s) on an upstream error or timeout; the list may be incomplete."
+                    "PAGINATION: stopped after {pages} page(s) {why}; the list may be incomplete. To carry on, \
+                     repeat the call with {} set to {cursor}.",
+                    p.into
                 )}));
             }
         }
-        self.log_event(caller, "paginate", json!({"tool": name, "pages": pages, "items": count, "partial": partial_error}));
-        Ok((merged, partial_error))
+        let partial = stopped.is_some();
+        self.log_event(caller, "paginate", json!({"tool": name, "pages": pages, "items": count, "partial": partial}));
+        Ok((merged, partial))
     }
 
     /// Errors are continuation prompts (law 6): append recovery instructions

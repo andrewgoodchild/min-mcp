@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Value};
 
 use auth::{ClaimChecks, JwtVerifier};
@@ -178,7 +179,8 @@ enum Cmd {
         common: Common,
         tool_id: String,
     },
-    /// Call a tool by id, with optional GraphQL-style field projection.
+    /// Call a tool by id, with optional GraphQL-style field projection. Exits 1
+    /// if the tool (or a composite's step) reports an error.
     Call {
         #[command(flatten)]
         common: Common,
@@ -190,6 +192,10 @@ enum Cmd {
         /// maps over an array), e.g. --fields 'data[].id,data[].amount,has_more'.
         #[arg(long, value_delimiter = ',')]
         fields: Vec<String>,
+        /// Print the whole MCP result as one JSON object (`content`, `isError`,
+        /// `structuredContent`) instead of its text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -215,7 +221,7 @@ async fn build_verifier(cfg: &Config, secrets: &Secrets, needed: bool) -> Result
     }
     if let Some(secret) = a.secret() {
         let secret = secrets.expand(&secret).await.context("resolving auth.jwt_secret")?;
-        return Ok(Some(JwtVerifier::Hs256(secret.into_bytes())));
+        return Ok(Some(JwtVerifier::Hs256(secret.expose_secret().as_bytes().to_vec().into())));
     }
     Ok(None)
 }
@@ -321,12 +327,12 @@ async fn main() -> Result<()> {
             let raw: Value = serde_json::from_str(&args).context("--args must be a JSON object")?;
             // a non-object is never dispatched, so has no mac to find
             let arguments = surface::call_arguments(Some(&raw)).context("--args must be a JSON object")?;
-            println!("{}", audit_chain::ArgsKey::new(&key).mac(&surface::canonical_args(&arguments)));
+            println!("{}", audit_chain::ArgsKey::new(key.expose_secret()).mac(&surface::canonical_args(&arguments)));
             Ok(())
         }
         Cmd::AuditVerify { file, key, config } => {
             let key = audit_key(key, config).await?;
-            let verdict = audit_chain::verify(&file, &key)?;
+            let verdict = audit_chain::verify(&file, key.expose_secret())?;
             if verdict.ok() {
                 println!("{}: {} line(s), chain intact", file, verdict.lines);
                 return Ok(());
@@ -360,6 +366,13 @@ async fn main() -> Result<()> {
                         &std::fs::read_to_string(&old_path)
                             .with_context(|| format!("reading old map {old_path}"))?,
                     )?;
+                    if old["fingerprint"] != current["fingerprint"] {
+                        eprintln!(
+                            "min-mcp: NOTE — {old_path} was saved by an older min-mcp, whose fingerprints did not \
+                             cover what a schema's $refs point at. Tools that use them show as changed this \
+                             once; check them, then save a new map."
+                        );
+                    }
                     let report = diff_maps(&old, &current);
                     println!("{}", serde_json::to_string_pretty(&report)?);
                     if report["breaking"].as_bool().unwrap_or(false) {
@@ -402,12 +415,19 @@ async fn main() -> Result<()> {
             println!("{}", b.surface.cli_details(&b.caller, &tool_id));
             Ok(())
         }
-        Cmd::Call { common, tool_id, args, fields } => {
+        Cmd::Call { common, tool_id, args, fields, json } => {
             let b = build(&common).await?;
             let arguments: Value =
                 serde_json::from_str(&args).context("--args must be a JSON object")?;
             let result = b.surface.cli_call(&b.caller, &tool_id, arguments, &fields).await?;
-            print_tool_result(&result);
+            if json {
+                println!("{result}");
+            } else {
+                print_tool_result(&result);
+            }
+            if result["isError"].as_bool().unwrap_or(false) {
+                std::process::exit(1); // the error is already printed, as the result
+            }
             Ok(())
         }
         Cmd::Serve(common) => {
@@ -436,7 +456,7 @@ async fn main() -> Result<()> {
 /// The audit HMAC key for `audit-verify` / `audit-args`. It may be inline, an
 /// `${env:…}`/`${file:…}` reference, or come from the config that wrote the
 /// log — a `${vault:…}` one needs the config's secret store to resolve at all.
-async fn audit_key(key: Option<String>, config: Option<String>) -> Result<String> {
+async fn audit_key(key: Option<String>, config: Option<String>) -> Result<SecretString> {
     match (key, config) {
         (Some(k), None) => Secrets::from_config(&Default::default()).expand(&k).await,
         (k, Some(cfg_path)) => {
@@ -513,9 +533,10 @@ fn index_source_map(m: &Value) -> (HashMap<String, String>, HashSet<String>) {
 
 /// Diff two source maps: which tools' schemas changed/were removed/added, and
 /// which overlays therefore need re-verification. `breaking` is true iff an
-/// overlaid tool changed or vanished.
+/// overlaid tool changed or vanished. An overlay left behind by a tool that is
+/// already gone from both maps counts too: it is still doing nothing.
 fn diff_maps(old: &Value, cur: &Value) -> Value {
-    let (old_sha, _) = index_source_map(old);
+    let (old_sha, old_overlaid) = index_source_map(old);
     let (cur_sha, cur_overlaid) = index_source_map(cur);
     let (mut changed, mut removed, mut added) = (Vec::new(), Vec::new(), Vec::new());
     for (id, s) in &cur_sha {
@@ -532,12 +553,14 @@ fn diff_maps(old: &Value, cur: &Value) -> Value {
     }
     let mut affected: Vec<String> = changed
         .iter()
-        .chain(&removed)
         .filter(|id| cur_overlaid.contains(*id))
+        .chain(removed.iter().filter(|id| old_overlaid.contains(*id)))
         .cloned()
         .collect();
+    affected.extend(cur["orphan_overlays"].as_array().into_iter().flatten().filter_map(|o| o["tool"].as_str().map(String::from)));
     for v in [&mut changed, &mut removed, &mut added, &mut affected] {
         v.sort();
+        v.dedup();
     }
     let breaking = !affected.is_empty();
     json!({

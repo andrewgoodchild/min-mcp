@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -27,6 +28,7 @@ use tokio::time::timeout;
 use crate::config::UpstreamConfig;
 use crate::jsonrpc::{self, response_id};
 use crate::modern::{self, Era, RpcError};
+use crate::secrets::Secrets;
 use crate::sync::{lock, read, write};
 
 /// The transport-level ceiling every per-call deadline is clamped to. An overlay
@@ -40,6 +42,17 @@ const MIN_RESPAWN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a cancellation notice may wait on the child's stdin.
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a child may leave its stdin unread while a frame is being written.
+/// Past it the child is wedged: the connection is dropped, or every later caller
+/// would queue behind this write forever. Per write, not per frame, so a slow
+/// reader of a large frame that keeps making progress is left alone.
+const WRITE_STALL: Duration = Duration::from_secs(10);
+
+/// The longest line read from a child: the same bound as an HTTP response, for
+/// the same reason. Nothing before the newline can be parsed, so without it a
+/// child that never sends one grows the buffer until the proxy dies.
+const MAX_LINE_BYTES: usize = crate::http_upstream::MAX_RESPONSE_BYTES;
 
 /// Typed marker for an overlay `timeout_s` deadline expiring — dispatch
 /// downcasts it into an agent-facing isError instead of a protocol error.
@@ -97,6 +110,10 @@ pub trait McpRpc {
     /// transport's own 120s ceiling still applies underneath).
     async fn rpc(&self, method: &str, params: Value, deadline: Option<Duration>) -> Result<Value>;
 
+    /// A `tools/list` has been read to its last page. For a transport that keeps
+    /// per-tool state from the listing.
+    fn tools_listed(&self) {}
+
     /// `meta` is the client's request `_meta` as [`modern::forward_meta`] left
     /// it. It rides beside the arguments, never inside them: the upstream must
     /// see exactly the arguments the agent sent.
@@ -133,10 +150,11 @@ pub trait McpRpc {
             let next = push_tools_page(&result, self.rpc_name(), upstream_idx, &mut tools);
             // a non-advancing cursor would refetch the same page forever
             if next.is_none() || next == cursor {
-                return Ok((tools, ttl));
+                break;
             }
             cursor = next;
         }
+        self.tools_listed();
         Ok((tools, ttl))
     }
 
@@ -183,7 +201,7 @@ pub fn negotiated_version(result: &Value) -> String {
     result.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION).to_string()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolDef {
     /// Index of the owning upstream in the Surface's upstream list.
     pub upstream_idx: usize,
@@ -259,6 +277,16 @@ struct Shared {
     stale: Arc<AtomicBool>,
 }
 
+impl Shared {
+    /// Nothing more will be answered on this connection: say so, then fail every
+    /// waiting caller. In that order, because a caller woken by the drain reads
+    /// `dead` to learn why. Returns how many were waiting.
+    fn fail(&self) -> usize {
+        self.dead.store(true, Ordering::Relaxed);
+        std::mem::take(&mut *lock(&self.pending)).len()
+    }
+}
+
 /// One spawned child: its handles, the reader task, and the id counter.
 struct Conn {
     _child: Child,
@@ -280,8 +308,13 @@ impl Drop for Conn {
 impl Conn {
     /// A connected child, and the era it turned out to be. `known` skips the
     /// probe on a respawn: the era belongs to the server, not the process.
-    async fn spawn(cfg: &UpstreamConfig, stale: Arc<AtomicBool>, known: Option<Era>) -> Result<(Conn, Era)> {
-        let mut conn = Self::start(cfg, stale.clone()).await?;
+    async fn spawn(
+        cfg: &UpstreamConfig,
+        env: &[(String, SecretString)],
+        stale: Arc<AtomicBool>,
+        known: Option<Era>,
+    ) -> Result<(Conn, Era)> {
+        let mut conn = Self::start(cfg, env, stale.clone()).await?;
         let era = match known {
             Some(era) => era,
             None => {
@@ -294,14 +327,14 @@ impl Conn {
         if era == Era::Legacy {
             // A server may crash on a method it doesn't know before `initialize`.
             if conn.shared.dead.load(Ordering::Relaxed) {
-                conn = Self::start(cfg, stale).await?;
+                conn = Self::start(cfg, env, stale).await?;
             }
             conn.handshake(cfg).await?;
         }
         Ok((conn, era))
     }
 
-    async fn start(cfg: &UpstreamConfig, stale: Arc<AtomicBool>) -> Result<Conn> {
+    async fn start(cfg: &UpstreamConfig, env: &[(String, SecretString)], stale: Arc<AtomicBool>) -> Result<Conn> {
         let command = cfg.command.as_ref().ok_or_else(|| {
             anyhow!(
                 "upstream {} has no `command` (expected an MCP server subprocess; `url` and `spec` are the other kinds)",
@@ -309,7 +342,7 @@ impl Conn {
             )
         })?;
         let mut cmd = Command::new(command);
-        cmd.args(&cfg.args).envs(&cfg.env);
+        cmd.args(&cfg.args).envs(env.iter().map(|(k, v)| (k, v.expose_secret())));
         if let Some(dir) = &cfg.cwd {
             cmd.current_dir(dir);
         }
@@ -329,7 +362,7 @@ impl Conn {
             dead: AtomicBool::new(false),
             stale,
         });
-        let reader = tokio::spawn(read_loop(BufReader::new(stdout).lines(), shared.clone()));
+        let reader = tokio::spawn(read_loop(BufReader::new(stdout), shared.clone()));
         Ok(Conn { _child: child, shared, next_id: AtomicI64::new(0), reader, modern: AtomicBool::new(false) })
     }
 
@@ -346,22 +379,40 @@ impl Conn {
         )
         .await
         .with_context(|| format!("initializing upstream {}", cfg.name))?;
-        self.notify("notifications/initialized", json!({})).await
+        self.notify("notifications/initialized", json!({}), WRITE_STALL).await
     }
 
     /// Write one frame. The writer lock makes a frame atomic: two concurrent
     /// callers can never interleave halves of a line.
-    async fn send_line(shared: &Shared, msg: &Value) -> Result<()> {
+    ///
+    /// Bounded by `stall`, applied inside so that giving up is safe: a frame cut
+    /// off part-way would run into the next one, so if any of it was written the
+    /// connection is dropped, not reused.
+    async fn send_line(shared: &Shared, msg: &Value, stall: Duration) -> Result<()> {
         let mut line = serde_json::to_string(msg)?;
         line.push('\n');
-        let mut w = shared.writer.lock().await;
-        w.write_all(line.as_bytes()).await?;
+        let stuck = || anyhow!("upstream {} stopped reading its stdin", shared.name);
+        let mut w = timeout(stall, shared.writer.lock()).await.map_err(|_| stuck())?;
+        let mut rest = line.as_bytes();
+        while !rest.is_empty() {
+            match timeout(stall, w.write(rest)).await {
+                Ok(Ok(0)) => bail!("upstream {} closed its stdin", shared.name),
+                Ok(Ok(n)) => rest = &rest[n..],
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => {
+                    if rest.len() < line.len() {
+                        shared.fail();
+                    }
+                    return Err(stuck());
+                }
+            }
+        }
         w.flush().await?;
         Ok(())
     }
 
-    async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        Self::send_line(&self.shared, &json!({"jsonrpc": "2.0", "method": method, "params": params})).await
+    async fn notify(&self, method: &str, params: Value, stall: Duration) -> Result<()> {
+        Self::send_line(&self.shared, &json!({"jsonrpc": "2.0", "method": method, "params": params}), stall).await
     }
 
     /// Tell the upstream to stop work on a request we gave up on, as MCP requires
@@ -374,7 +425,7 @@ impl Conn {
             return;
         }
         let params = json!({"requestId": id, "reason": "min-mcp: request timed out"});
-        let _ = timeout(CANCEL_WRITE_TIMEOUT, self.notify("notifications/cancelled", params)).await;
+        let _ = self.notify("notifications/cancelled", params, CANCEL_WRITE_TIMEOUT).await;
     }
 
     /// Send a request and await ITS response. The write completes before the
@@ -387,9 +438,8 @@ impl Conn {
         lock(&self.shared.pending).insert(id, tx);
         let params = if self.modern.load(Ordering::Relaxed) { modern::with_meta(params) } else { params };
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(e) = Self::send_line(&self.shared, &frame).await {
-            lock(&self.shared.pending).remove(&id);
-            self.shared.dead.store(true, Ordering::Relaxed);
+        if let Err(e) = Self::send_line(&self.shared, &frame, WRITE_STALL).await {
+            self.shared.fail();
             return Err(e).with_context(|| format!("writing {method} to upstream {}", self.shared.name));
         }
         // The reader may have drained `pending` (child gone) between our
@@ -435,13 +485,24 @@ impl Conn {
 /// requests (ping; everything else method-not-found) so a blocking upstream
 /// can't stall us, note catalog-change notifications, skip banner noise. On
 /// EOF, fail every in-flight call and mark the connection dead.
-async fn read_loop(mut lines: Lines<BufReader<ChildStdout>>, shared: Arc<Shared>) {
+async fn read_loop(mut stdout: BufReader<ChildStdout>, shared: Arc<Shared>) {
+    let mut line = Vec::new();
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(l)) => l,
-            _ => break,
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        line.clear();
+        match (&mut stdout).take(MAX_LINE_BYTES as u64 + 1).read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.len() > MAX_LINE_BYTES {
+            // Which call it answers is somewhere in a line that can't be parsed.
+            crate::log_error!(
+                "upstream {} sent a line over {} MiB; dropping the connection",
+                shared.name,
+                MAX_LINE_BYTES / (1024 * 1024)
+            );
+            break;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue; // stray non-JSON output
         };
         // A message carrying a method is a request/notification FROM the
@@ -454,7 +515,7 @@ async fn read_loop(mut lines: Lines<BufReader<ChildStdout>>, shared: Arc<Shared>
                     } else {
                         jsonrpc::error(req_id, jsonrpc::METHOD_NOT_FOUND, format!("min-mcp does not support {method}"))
                     };
-                    if Conn::send_line(&shared, &reply).await.is_err() {
+                    if Conn::send_line(&shared, &reply, WRITE_STALL).await.is_err() {
                         break;
                     }
                 }
@@ -479,19 +540,13 @@ async fn read_loop(mut lines: Lines<BufReader<ChildStdout>>, shared: Arc<Shared>
             let _ = tx.send(outcome); // caller may have timed out and left
         }
     }
-    // Before the drain: a caller woken by it reads `dead` to learn why.
-    shared.dead.store(true, Ordering::Relaxed);
-    let in_flight = std::mem::take(&mut *lock(&shared.pending));
-    if in_flight.is_empty() {
-        crate::log_warn!("upstream {} exited; it will be respawned on the next call", shared.name);
-    } else {
-        crate::log_warn!(
-            "upstream {} exited with {} call(s) in flight; they fail now, it respawns on the next call",
-            shared.name,
-            in_flight.len()
-        );
+    match shared.fail() {
+        0 => crate::log_warn!("upstream {} exited; it will be respawned on the next call", shared.name),
+        n => crate::log_warn!(
+            "upstream {} exited with {n} call(s) in flight; they fail now, it respawns on the next call",
+            shared.name
+        ),
     }
-    // dropping `in_flight` fails every waiting caller with "closed its stdout"
 }
 
 pub struct Upstream {
@@ -500,6 +555,8 @@ pub struct Upstream {
     /// compact re-encode of JSON text blocks; `raw` = byte-for-byte).
     pub result_format: crate::config::ResultFormat,
     cfg: UpstreamConfig,
+    /// `env:` with its `${…}` references resolved, reused on a respawn.
+    env: Vec<(String, SecretString)>,
     /// The live connection, replaced on respawn. A healthy call only reads it
     /// (clone an `Arc`), so callers never queue behind one another here.
     conn: RwLock<Option<Arc<Conn>>>,
@@ -514,14 +571,20 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    pub async fn spawn(cfg: &UpstreamConfig) -> Result<Self> {
+    pub async fn spawn(cfg: &UpstreamConfig, secrets: &Secrets) -> Result<Self> {
+        let mut env = Vec::with_capacity(cfg.env.len());
+        for (k, v) in &cfg.env {
+            let v = secrets.expand(v).await.with_context(|| format!("resolving env {k} for upstream {}", cfg.name))?;
+            env.push((k.clone(), v));
+        }
         let stale = Arc::new(AtomicBool::new(false));
-        let (conn, era) = Conn::spawn(cfg, stale.clone(), None).await?;
+        let (conn, era) = Conn::spawn(cfg, &env, stale.clone(), None).await?;
         crate::log_debug!("upstream {} speaks the {era:?} protocol", cfg.name);
         Ok(Upstream {
             name: cfg.name.clone(),
             result_format: cfg.result_format(),
             cfg: cfg.clone(),
+            env,
             conn: RwLock::new(Some(Arc::new(conn))),
             respawn: tokio::sync::Mutex::new(()),
             stale,
@@ -573,7 +636,7 @@ impl Upstream {
             self.cfg.command.as_deref().unwrap_or("")
         );
         *lock(&self.last_spawn) = now;
-        let (conn, _) = Conn::spawn(&self.cfg, self.stale.clone(), Some(self.era))
+        let (conn, _) = Conn::spawn(&self.cfg, &self.env, self.stale.clone(), Some(self.era))
             .await
             .with_context(|| format!("respawning upstream {}", self.name))?;
         let conn = Arc::new(conn);
@@ -606,7 +669,7 @@ mod tests {
     /// An upstream running `script` under `sh`.
     async fn spawn_script(script: &str) -> Result<Upstream> {
         let yaml = format!("upstreams:\n  - name: u\n    command: sh\n    args: [\"-c\", {}]\n", serde_json::to_string(script)?);
-        Upstream::spawn(&Config::from_yaml(&yaml).expect("config").upstreams[0]).await
+        Upstream::spawn(&Config::from_yaml(&yaml).expect("config").upstreams[0], &Secrets::env_only()).await
     }
 
     /// Reply to each line with the same `id`, chosen by the first matching case.
@@ -678,5 +741,45 @@ mod tests {
         let names = listed_by(&answer).await;
         let _ = std::fs::remove_file(&mark);
         assert_eq!(names, ["legacy"]);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_stops_reading_fails_the_write_instead_of_holding_it() {
+        // Answers the handshake, then never reads again: the pipe fills.
+        let script = LOOP.replace("DISCOVER", ":").replace("    esac\n    done", "    esac\n      case \"$line\" in *initialized*) sleep 30 ;; esac\n    done");
+        let up = spawn_script(&script).await.expect("spawn");
+        let conn = read(&up.conn).clone().unwrap();
+        let big = json!({"pad": "x".repeat(4 * 1024 * 1024)});
+        let started = Instant::now();
+        let err = Conn::send_line(&conn.shared, &big, Duration::from_millis(300)).await.unwrap_err();
+        assert!(err.to_string().contains("stopped reading"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(conn.shared.dead.load(Ordering::Relaxed), "half a frame is in the pipe: the connection can't be reused");
+    }
+
+    #[tokio::test]
+    async fn a_line_without_end_drops_the_connection() {
+        let script = LOOP.replace("DISCOVER", ":").replace(
+            "      esac\n    done",
+            &format!("        *'\"method\":\"tools/call\"'*) head -c {} /dev/zero | tr '\\0' x; sleep 30 ;;\n      esac\n    done", MAX_LINE_BYTES + 2),
+        );
+        let up = spawn_script(&script).await.expect("spawn");
+        let err = timeout(Duration::from_secs(20), up.rpc("tools/call", json!({"name": "x"}), None)).await.expect("not left waiting");
+        assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn env_values_are_secret_references() {
+        std::env::set_var("MINMCP_TEST_CHILD_KEY", "from-the-store");
+        let script = LOOP.replace("DISCOVER", ":").replace(r#""name":"legacy""#, r#""name":"'"$KEY"'""#);
+        let yaml = format!(
+            "upstreams:\n  - name: u\n    command: sh\n    args: [\"-c\", {}]\n    env: {{KEY: \"${{MINMCP_TEST_CHILD_KEY}}\"}}\n",
+            serde_json::to_string(&script).unwrap()
+        );
+        let cfg = Config::from_yaml(&yaml).unwrap();
+        let up = Upstream::spawn(&cfg.upstreams[0], &Secrets::env_only()).await.unwrap();
+        assert_eq!(up.list_tools(0).await.unwrap()[0].name, "from-the-store");
+        let unset = Config::from_yaml(&yaml.replace("MINMCP_TEST_CHILD_KEY", "MINMCP_TEST_UNSET_KEY")).unwrap();
+        assert!(Upstream::spawn(&unset.upstreams[0], &Secrets::env_only()).await.is_err());
     }
 }

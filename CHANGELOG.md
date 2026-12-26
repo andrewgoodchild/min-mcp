@@ -20,8 +20,77 @@ All notable changes to min-mcp. Format loosely follows
   gate, not the policy engine: argument-level rules stay in OPA, Cedar, a warrant verifier,
   or a service of your own.
 
+- **`minmcp call --json`** prints the whole MCP result as one object.
+- **JWKS keys beyond RS256**: RS384, RS512, PS256/384/512, and ES256/ES384 for elliptic-curve
+  keys. The published key decides what it may verify, never the token.
+- **`http.limits.max_connections`** bounds open connections (default: no bound).
+- **`http.allowed_origins`** admits named browser origins besides loopback ones.
+- **`${…}` references in a subprocess upstream's `env:`.**
+- **More `minmcp access` warnings**: `trusted_headers` without client certificates, bearer
+  tokens accepted for any audience, introspection that fails open, and a scope that grants a
+  composite but not its step tools. These can turn an `access --strict` job red.
+
+### Changed
+
+- **`minmcp call` exits 1 when the tool reports an error**, a failed composite included. It
+  exited 0, so a script could not tell. The result is still printed on stdout.
+- **`schema_sha` now follows a spec's `$ref`s.** A change inside a shared schema was invisible
+  to `authored_sha` and `map --diff`. **An `authored_sha` pinned on a spec tool that uses
+  `$ref`s will report `changed`** (a warning, never `broken`) until re-pinned from
+  `minmcp map`; other pins are unaffected. A first `map --diff` against an older map says so.
+- **An overlay's `response.jq` that doesn't parse or compile refuses to start.** It was skipped
+  on every call, so whatever it was written to strip went through.
+- **A subprocess `env:` value containing `${…}` is resolved**, where it used to be passed
+  literally. One that can't be resolved is a startup error.
+- **A relative `secrets.vault.ca_cert` is relative to the config file**, like every other path.
+
+### Security
+
+- **An authorizer answer that can't be read no longer allows the call.** A 2xx whose body was
+  cut off counted as an empty body, which means allow, though it may have said
+  `"allow": false`. It is now an outage. Answers are capped at 64 KiB.
+- **`Origin: null` is refused.** Any website can send it from a sandboxed iframe, which let a
+  page past the DNS-rebinding check on a loopback server.
+- **Poisoning checks read the whole definition.** Only the tool's name and description were
+  checked, so an instruction in a parameter description, title, annotation or output schema
+  went unflagged. Still no hits on 4,181 operations from six real specs.
+- **`minmcp://tools` no longer tells a scoped caller how many tools and overlays exist.**
+- **Audit lines are written in chain order.** Two concurrent calls could swap lines in the file,
+  which `audit-verify` reports as tampering. It also gives the file's real line numbers, and
+  neither it nor a restart reads the whole log into memory.
+- **Dependencies**: `url`, `serde_json`, `rustls`, `pin-project-lite` and others, clearing the
+  advisories and yanked releases that had `cargo audit` failing.
+- Resolved secrets are held as secrets in more places, cached reads are keyed by a digest of
+  their arguments, and JWKS, introspection and authorizer replies are size-capped.
+
 ### Fixed
 
+- **A composite checks its `inputs` before the first step.** A missing required input was found
+  by the step that used it, after earlier steps had written. `fields` now applies to composites.
+- **A paginated list that stops at `max_pages` says it is incomplete.** It reported
+  `has_more: false` and was cached as whole. It now keeps `more` true and the cursor to resume
+  from, adds a note, and isn't cached; a complete list no longer carries a stale cursor. Each
+  page also gets its own `{{uuid}}`/`{{now}}`/`{{hash}}` headers.
+- **OpenAPI: parameters declared on a path apply to its operations**, a `$ref` request body is
+  sent as its own media type (JSON was sent form-encoded), `$ref`s with escaped segments
+  resolve, and Swagger 2 bodies honour `consumes` and required form fields.
+- **`map --diff` treats a removed tool that had an overlay as breaking.**
+- **Scoped search applies scopes before cutting to `k`**, so a caller who can see few tools
+  still finds them.
+- **A re-listed tool whose annotations changed is re-indexed**, and its upstream's cached reads
+  are dropped.
+- **The read cache can't be refilled with a pre-write answer** by a read that raced the write,
+  and evicts its oldest entry when full instead of everything.
+- **A subprocess upstream that stops reading, or sends a line without end, no longer blocks its
+  callers or grows memory**: the connection is dropped and respawned.
+- **A deadline that expires while a response body is arriving is reported as `TIMEOUT`**, and a
+  write whose reply was lost is no longer called safe to re-run.
+- **`serve --http` finishes calls in flight on SIGTERM or Ctrl-C.**
+- A resource URI listed by two upstreams is read from one the caller can see. A null path
+  parameter is reported missing instead of sent as `null`. Passthrough no longer advertises
+  meta-tools it doesn't have. Introspection verdicts expire with the token. Withdrawn
+  `x-mcp-header` mappings stop being sent. A tool result that quotes `tools/list_changed` no
+  longer triggers a re-list.
 - **A client's request `_meta` now reaches the upstream.** The `_meta` a client attaches to
   its `tools/call` (trace context, a vendor envelope) was dropped at the proxy. It is now
   forwarded on the upstream call made on the client's behalf, including every auto-pagination

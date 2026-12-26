@@ -28,6 +28,9 @@ use crate::secrets::Secrets;
 /// sentence; past this it is a body that was never meant as one.
 const REASON_MAX: usize = 500;
 
+/// The most read of an authorizer's answer: a decision and a sentence.
+const BODY_MAX: usize = 64 * 1024;
+
 /// The JSON fields a denial's reason is read from, in order.
 const REASON_FIELDS: [&str; 5] = ["reason", "message", "error", "detail", "code"];
 
@@ -71,7 +74,7 @@ impl Authorizer {
         crate::crypto::install_provider();
         let mut headers = Vec::with_capacity(cfg.headers.len());
         for (k, v) in &cfg.headers {
-            headers.push((k.clone(), SecretString::from(secrets.expand(v).await?)));
+            headers.push((k.clone(), secrets.expand(v).await?));
         }
         // The timeout IS the control: this sits in front of every call, so a
         // hung authorizer would stall the proxy. Redirects stay on the origin,
@@ -126,8 +129,19 @@ impl Authorizer {
             Err(e) => return Decision::Unavailable { why: e.to_string() },
         };
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        classify(status, &text)
+        match crate::http_upstream::read_capped(resp, BODY_MAX).await {
+            Ok(text) => classify(status, &text),
+            // A 2xx whose body was lost is not an allow: the body may have said
+            // `"allow": false`. Any other status decides without its body.
+            Err(e) if (200..300).contains(&status) => Decision::Unavailable {
+                why: if crate::http_upstream::is_timeout(&e) {
+                    "timed out".into()
+                } else {
+                    format!("unreadable answer: {e:#}")
+                },
+            },
+            Err(_) => classify(status, ""),
+        }
     }
 }
 
@@ -201,5 +215,28 @@ mod tests {
         assert!(r.starts_with("line one line two x"), "{r}");
         assert!(r.ends_with('…'));
         assert_eq!(r.chars().count(), REASON_MAX + 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_not_an_allow() {
+        let decide = |url: String| async move {
+            let cfg = crate::config::Config::from_yaml(&format!("upstreams: []\nauthorizer:\n  url: \"{url}\"\n")).unwrap();
+            let az = Authorizer::new(cfg.authorizer.as_ref().unwrap(), &Secrets::env_only()).await.unwrap();
+            let caller = Caller::default();
+            let args = serde_json::json!({});
+            az.decide(&Request {
+                caller: &caller, tool_id: "u.t", upstream: "u", name: "t", read_only: None, arguments: &args, meta: None,
+            })
+            .await
+        };
+        // cut off in the middle of what may have been `"allow": false`
+        let cut = crate::testserver::cut_short("200 OK\r\nContent-Length: 99", r#"{"allow":"#, std::time::Duration::ZERO);
+        assert!(matches!(decide(cut).await, Decision::Unavailable { .. }));
+        let huge = format!(r#"{{"pad": "{}", "allow": false}}"#, "x".repeat(BODY_MAX));
+        let srv = crate::testserver::spawn(move |_, _| crate::testserver::Reply::json(huge.clone())).await;
+        assert!(matches!(decide(srv.url()).await, Decision::Unavailable { .. }));
+        // a refusal's status is enough on its own
+        let cut = crate::testserver::cut_short("403 Forbidden\r\nContent-Length: 99", "x", std::time::Duration::ZERO);
+        assert!(matches!(decide(cut).await, Decision::Deny { .. }));
     }
 }

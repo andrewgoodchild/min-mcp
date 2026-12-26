@@ -104,7 +104,7 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 # rt-multi-thread: the surface is shared (Arc), not locked, so concurrent
 # callers run on separate workers and one slow upstream call blocks only its own.
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-util", "io-std", "process", "time", "sync", "net"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-util", "io-std", "process", "time", "sync", "net", "fs", "signal"] }
 # Logging over the ecosystem-standard `tracing`; one subscriber also captures
 # rmcp's own spans. Trimmed features (no ansi colours — output goes to stderr).
 tracing = "0.1"

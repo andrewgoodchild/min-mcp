@@ -251,3 +251,45 @@ fn http_rejects_a_foreign_origin() {
         "a foreign Origin should be refused with 4xx, got {code}"
     );
 }
+
+#[test]
+fn a_call_in_flight_finishes_when_the_server_is_told_to_stop() {
+    let mut s = Server::start_with("tests/fixtures/e2e-timeout.yaml");
+    let (_, headers) = s.post(INIT, None);
+    let sid = session_of(&headers);
+    std::thread::scope(|sc| {
+        let call = sc.spawn(|| {
+            s.post(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_tool","arguments":{"tool_id":"slow.sleepy","arguments":{}}}}"#, Some(&sid)).0
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        s.inner.sigterm();
+        let body = call.join().unwrap();
+        assert!(body.contains("TIMEOUT"), "the tool's answer, not a dropped connection: {body:?}");
+    });
+    let status = s.inner.exited(std::time::Duration::from_secs(12)).expect("it stops");
+    assert!(status.success(), "a requested stop is not a failure: {status}");
+}
+
+#[test]
+fn an_idle_server_stops_at_once() {
+    let mut s = Server::start();
+    s.inner.sigterm();
+    assert!(s.inner.exited(std::time::Duration::from_secs(5)).is_some_and(|st| st.success()));
+}
+
+#[test]
+fn past_max_connections_a_client_waits_for_a_slot() {
+    let s = Server::start_with("tests/fixtures/e2e-http-options.yaml");
+    let status = |max_time: &str| {
+        let out = Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", max_time, &format!("http://{}/", s.addr)])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let held = std::net::TcpStream::connect(&s.addr).unwrap(); // the one connection
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(status("1"), "000", "not answered while the slot is taken");
+    drop(held);
+    assert_ne!(status("10"), "000", "served once it is free");
+}

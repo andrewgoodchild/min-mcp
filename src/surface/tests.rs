@@ -37,6 +37,7 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         log_chain: None,
         args_key: None,
         read_cache: Mutex::new(std::collections::HashMap::new()),
+        cache_epoch: Mutex::new(std::collections::HashMap::new()),
         resource_origin: Mutex::new(std::collections::HashMap::new()),
         breakers: Mutex::new(std::collections::HashMap::new()),
         limits: super::ratelimit::Buckets::default(),
@@ -2080,4 +2081,229 @@ async fn one_upstreams_refused_change_does_not_hold_back_anothers() {
     let cat = s.cat();
     assert!(cat.def("b.b_new").is_some(), "b re-indexed");
     assert!(cat.def("a.a_tool").is_some() && cat.def("a.sneaky").is_none(), "a keeps its last good tools");
+}
+
+// --- lists that end early, inputs checked first, and what a caller can infer ---
+
+const PAGED: &str = "overlays:\n  - tool: up.list_items\n    \
+                     paginate: { items: data, cursor: next_cursor, into: cursor, max_pages: MAX }\n";
+
+#[tokio::test]
+async fn a_list_cut_off_at_max_pages_says_so_and_can_be_resumed() {
+    let srv = recording_server().await;
+    let s = surface_over(&srv, &format!("read_cache_ttl_s: 60\n{}", PAGED.replace("MAX", "1"))).await;
+    let who = anon();
+    let call = || s.call(&who, "call_tool", json!({"tool_id": "up.list_items", "arguments": {}}));
+    let r = call().await.unwrap();
+    let page: Value = serde_json::from_str(result_text(&r)).unwrap();
+    assert_eq!(page["next_cursor"], "c2", "where to carry on from: {r}");
+    let note = r["content"][1]["text"].as_str().unwrap();
+    assert!(note.contains("max_pages") && note.contains(r#"cursor set to "c2""#), "{note}");
+    call().await.unwrap();
+    assert_eq!(calls_seen(&srv).len(), 2, "an incomplete list is not cached");
+}
+
+#[tokio::test]
+async fn a_complete_list_has_no_cursor_left() {
+    let srv = recording_server().await;
+    let s = surface_over(&srv, &PAGED.replace("MAX", "5")).await;
+    let r = s.call(&anon(), "call_tool", json!({"tool_id": "up.list_items", "arguments": {}})).await.unwrap();
+    let page: Value = serde_json::from_str(result_text(&r)).unwrap();
+    assert_eq!(page, json!({"data": [{"id": "i1"}, {"id": "i3"}], "next_cursor": null}));
+    assert_eq!(calls_seen(&srv).len(), 2);
+}
+
+#[tokio::test]
+async fn each_page_is_sent_with_its_own_generated_headers() {
+    use crate::testserver::Reply;
+    let srv = crate::testserver::spawn(|n, _| {
+        Reply::json(if n == 1 { r#"{"data":[1],"next":"c2"}"# } else { r#"{"data":[2]}"# })
+    })
+    .await;
+    let spec = std::env::temp_dir().join(format!("minmcp_pages_{}.json", std::process::id()));
+    std::fs::write(&spec, r#"{"paths":{"/l":{"get":{"operationId":"List","parameters":[{"name":"cursor","in":"query"}]}}}}"#).unwrap();
+    let yaml = format!(
+        "upstreams:\n  - {{name: up, spec: {:?}, base_url: \"{}\"}}\noverlays:\n  - tool: up.List\n    \
+         headers: {{Idempotency-Key: \"{{{{hash}}}}\", X-Id: \"{{{{uuid}}}}\"}}\n    \
+         paginate: {{items: data, cursor: next, into: query_params.cursor}}\n",
+        spec.display().to_string(), srv.url()
+    );
+    let s = Surface::build(Config::from_yaml(&yaml).unwrap(), Secrets::env_only()).await.unwrap();
+    s.call(&anon(), "call_tool", json!({"tool_id": "up.List", "arguments": {}})).await.unwrap();
+    let _ = std::fs::remove_file(&spec);
+    let pages = srv.seen();
+    assert_eq!(pages.len(), 2);
+    for h in ["Idempotency-Key", "X-Id"] {
+        assert!(pages[0].header(h).is_some());
+        assert_ne!(pages[0].header(h), pages[1].header(h), "{h}: a replayed page 1 is what an idempotent API would return");
+    }
+}
+
+const COMPOSITE: &str = "workflows:\n  - id: up.flow\n    inputs:\n      type: object\n      properties:\n        \
+    body: {type: object, properties: {name: {type: string}}, required: [name]}\n        note: {type: string, nullable: true}\n      \
+    required: [body, note, undescribed]\n    steps:\n      - {id: who, tool: up.whoami, input: {}, output: {user: user}}\n    \
+    outputs: {user: \"$steps.who.user\", name: \"$inputs.body.name\"}\n";
+
+#[tokio::test]
+async fn a_composites_inputs_are_checked_before_its_first_step() {
+    let srv = recording_server().await;
+    let s = surface_over(&srv, &format!("preflight: false\n{COMPOSITE}")).await;
+    let who = anon();
+    let call = |arguments: Value| s.call(&who, "call_tool", json!({"tool_id": "up.flow", "arguments": arguments}));
+    for (arguments, says) in [
+        (json!({"note": "n", "undescribed": 1}), "\"field\":\"body\""),
+        (json!({"body": {}, "note": "n", "undescribed": 1}), "body.name"),
+        (json!({"body": "text", "note": "n", "undescribed": 1}), "expected_object"),
+        (json!({"body": {"name": "x"}, "note": null}), "undescribed"),
+    ] {
+        let r = call(arguments.clone()).await.unwrap();
+        let text = result_text(&r);
+        assert!(r["isError"] == json!(true) && text.starts_with("PREFLIGHT_ERROR") && text.contains(says), "{arguments}: {text}");
+    }
+    assert!(calls_seen(&srv).is_empty(), "nothing ran");
+    // complete, with a null the schema allows and an object sent as a string
+    let r = call(json!({"body": "{\"name\": \"x\"}", "note": null, "undescribed": 1})).await.unwrap();
+    let out: Value = serde_json::from_str(result_text(&r)).unwrap();
+    assert_eq!(out, json!({"user": "tester", "name": "x"}));
+}
+
+#[tokio::test]
+async fn fields_narrow_a_composites_result() {
+    let srv = recording_server().await;
+    let s = surface_over(&srv, COMPOSITE).await;
+    let args = json!({"body": {"name": "x"}, "note": null, "undescribed": 1});
+    let r = s.call(&anon(), "call_tool", json!({"tool_id": "up.flow", "arguments": args, "fields": ["user"]})).await.unwrap();
+    assert_eq!(result_text(&r), r#"{"user":"tester"}"#);
+}
+
+#[tokio::test]
+async fn a_withdrawn_read_only_hint_is_a_change_and_drops_cached_reads() {
+    let tool = |ro: bool| json!({"name": "t", "description": "d", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": ro}}).to_string();
+    let tools = std::sync::Arc::new(Mutex::new(tool(true)));
+    let (t, now) = (tools.clone(), tool(false));
+    let srv = changing_server(tools, None, move || {
+        *crate::sync::lock(&t) = now.clone();
+        true
+    })
+    .await;
+    let s = surface_over(&srv, "read_cache_ttl_s: 60\n").await;
+    s.call(&anon(), "call_tool", json!({"tool_id": "up.t", "arguments": {}})).await.unwrap();
+    assert_eq!(lock(&s.read_cache).len(), 1);
+    assert!(s.refresh_if_due().await, "same name, description and schema, but a different tool");
+    assert_eq!(s.cat().def("up.t").unwrap().read_only, Some(false));
+    assert!(lock(&s.read_cache).is_empty());
+}
+
+#[test]
+fn a_read_that_raced_a_write_is_not_cached() {
+    let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![tool_on(0, "a.r"), tool_on(1, "b.r")]);
+    let key = |id: &str| (id.to_string(), "k".to_string());
+    let (a, b) = (s.cache_epoch(0), s.cache_epoch(1)); // two reads go out
+    drop(super::cache::BustOnDrop(&s, 0)); // a write to `a` finishes first
+    s.cache_read(key("a.r"), 0, a, &json!("old"));
+    s.cache_read(key("b.r"), 1, b, &json!("fine"));
+    let cache = lock(&s.read_cache);
+    assert!(!cache.contains_key(&key("a.r")) && cache.contains_key(&key("b.r")));
+}
+
+#[test]
+fn a_full_cache_loses_its_oldest_entry_only() {
+    let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
+    let max = super::cache::READ_CACHE_MAX_ENTRIES;
+    for i in 0..=max {
+        s.cache_read(("a.r".into(), i.to_string()), 0, 0, &json!(i));
+    }
+    let cache = lock(&s.read_cache);
+    assert_eq!(cache.len(), max);
+    assert!(!cache.contains_key(&("a.r".into(), "0".into())) && cache.contains_key(&("a.r".into(), "1".into())));
+}
+
+#[test]
+fn a_scoped_caller_finds_the_one_tool_it_may_see() {
+    let mut tools: Vec<ToolDef> = (0..50).map(|i| tool_on(0, &format!("a.list_{i}"))).collect();
+    tools.push(tool_on(0, "a.zz_list_long_name_ranked_last"));
+    let mut s = test_surface(scoped_cfg(json!([{"scope": "one", "tools": ["a.zz*"]}])), tools);
+    let corpus = super::catalog::corpus(&s.config, &s.cat().tools);
+    s.cat_mut().index = Index::build(&corpus);
+    let (_, served) = s.search_text(&Caller::with_scopes(vec!["one".into()]), "list", 1);
+    assert_eq!(served, ["a.zz_list_long_name_ranked_last"]);
+}
+
+#[test]
+fn a_scoped_source_map_counts_only_what_the_caller_sees() {
+    let mut cfg = scoped_cfg(json!([{"scope": "r", "tools": ["a.one"]}]));
+    cfg.mode = Mode::Passthrough;
+    cfg.overlays = serde_yaml::from_str("[{tool: a.one, description: x}, {tool: a.two, description: y}, {tool: a.gone}]").unwrap();
+    let mut s = test_surface(cfg, vec![tool_on(0, "a.one"), tool_on(0, "a.two"), tool_on(0, "a.three")]);
+    s.build_exposed();
+    let counts = |m: Value| (m["tool_count"].clone(), m["exposed_by_name"].clone(), m["overlaid"].clone());
+    assert_eq!(counts(s.source_map(Some(&Caller::with_scopes(vec!["r".into()])))), (json!(1), json!(1), json!(1)));
+    assert_eq!(counts(s.source_map(None)), (json!(3), json!(3), json!(3)));
+}
+
+#[test]
+fn concurrent_audit_lines_reach_the_file_in_chain_order() {
+    let (mut s, path) = logged_surface("upstreams: []\n", "race");
+    s.log_chain = Some(Mutex::new(crate::audit_chain::Chain::new("k")));
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            sc.spawn(|| (0..200).for_each(|i| s.log_event(&anon(), "call", json!({"i": i}))));
+        }
+    });
+    let v = crate::audit_chain::verify(path.to_str().unwrap(), "k").unwrap();
+    assert!(v.ok() && v.lines == 1600, "{} lines, {:?}", v.lines, v.failures);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn the_access_report_names_identity_that_can_be_borrowed() {
+    let yaml = "upstreams: []\nauth:\n  jwt_secret: s\n  trusted_headers: {scopes: X-S, subject: X-U}\n  \
+                introspection: {url: \"https://i\", client_id: c, client_secret: s, fail_open: true}\n\
+                scopes:\n  rules:\n    - {scope: half, tools: [up.flow, up.a]}\n    - {scope: whole, tools: [\"up.*\"]}\n\
+                workflows:\n  - {id: up.flow, steps: [{id: a, tool: up.a}, {id: b, tool: up.b}]}\n";
+    let warnings = |y: &str| test_surface(Config::from_yaml(y).unwrap(), vec![]).access_report(&anon(), 0)["warnings"].to_string();
+    let w = warnings(yaml);
+    for want in ["trusted_headers without client certificates", "whatever they were issued for", "a revoked token is accepted",
+                 "scope half grants composite up.flow but not its step tool(s) up.b"] {
+        assert!(w.contains(want), "missing {want:?}: {w}");
+    }
+    assert!(!w.contains("scope whole grants"), "{w}");
+    let fixed = yaml.replace("jwt_secret: s", "jwt_secret: s\n  audience: me").replace("fail_open: true", "fail_open: false")
+        + "http:\n  tls: {cert_file: c, key_file: k, client_ca_file: ca}\n";
+    let w = warnings(&fixed);
+    assert!(!w.contains("certificates") && !w.contains("issued for") && !w.contains("revoked"), "{w}");
+}
+
+#[tokio::test]
+async fn a_uri_two_upstreams_list_is_read_from_the_one_the_caller_can_see() {
+    use crate::testserver::Reply;
+    let server = |who: &'static str| crate::testserver::spawn(move |_, got| {
+        let result = if got.body.contains("server/discover") {
+            return Reply::json(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}"#);
+        } else if got.body.contains("resources/list") {
+            json!({"resources": [{"uri": "doc://x", "name": "x"}]})
+        } else if got.body.contains("resources/read") {
+            json!({"contents": [{"uri": "doc://x", "text": who}]})
+        } else if got.body.contains("tools/list") {
+            json!({"tools": [{"name": "t", "description": "d", "inputSchema": {"type": "object"}}]})
+        } else {
+            json!({"protocolVersion": "2025-06-18", "capabilities": {"resources": {}}})
+        };
+        Reply::json(json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
+    });
+    let (a, b) = (server("a").await, server("b").await);
+    let yaml = format!(
+        "upstreams:\n  - {{name: a, url: \"{}\"}}\n  - {{name: b, url: \"{}\"}}\nscopes:\n  rules:\n    \
+         - {{scope: a, tools: [\"a.*\"]}}\n    - {{scope: b, tools: [\"b.*\"]}}\n",
+        a.url(), b.url()
+    );
+    let s = Surface::build(Config::from_yaml(&yaml).unwrap(), Secrets::env_only()).await.unwrap();
+    let caller = |x: &str| Caller::with_scopes(vec![x.to_string()]);
+    s.list_resources(&caller("a")).await;
+    s.list_resources(&caller("b")).await;
+    for who in ["a", "b"] {
+        let r = s.read_resource(&caller(who), "doc://x").await.unwrap();
+        assert_eq!(r["contents"][0]["text"], who);
+    }
+    assert!(s.read_resource(&anon(), "doc://x").await.is_err());
 }

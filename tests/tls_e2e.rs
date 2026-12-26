@@ -238,10 +238,17 @@ fn a_loopback_origin_is_allowed_on_any_port_and_either_scheme() {
         "http://[::1]:9000",
         "http://[0:0:0:0:0:0:0:1]:8080",
         "http://localhost.",
-        "null",
     ] {
         let code = status_with_origin(&s.url(), Some(ok));
         assert_ne!(code, "403", "Origin {ok} should be allowed, got {code}");
+    }
+}
+
+#[test]
+fn a_configured_origin_is_allowed_beside_the_loopback_ones() {
+    let s = HttpServer::start("127.0.0.1", &["--config", "tests/fixtures/e2e-http-options.yaml"]);
+    for (origin, refused) in [("https://app.example.com", false), ("http://localhost:3000", false), ("https://other.example.com", true)] {
+        assert_eq!(status_with_origin(&s.url(), Some(origin)) == "403", refused, "{origin}");
     }
 }
 
@@ -268,6 +275,8 @@ fn a_cross_origin_post_is_refused_with_403() {
         "http://169.254.169.254",
         "http://[2001:db8::1]",
         "http://[2001:db8::1]:8080",
+        // A sandboxed iframe, which any page on the web can open.
+        "null",
     ] {
         assert_eq!(status_with_origin(&s.url(), Some(bad)), "403", "Origin {bad} must be refused");
     }

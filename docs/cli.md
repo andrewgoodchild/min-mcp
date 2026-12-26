@@ -48,7 +48,11 @@ minmcp map --config myconfig.yaml --diff old.json # compare vs a saved map
 ```
 
 With `--diff`, it compares against a saved map and reports which tools changed and
-which overlays must be re-verified — **exit code 1** if anything breaking changed.
+which overlays must be re-verified — **exit code 1** if anything breaking changed:
+a tool with an overlay changed or was removed, or an overlay targets a tool that
+isn't there. A spec tool's fingerprint covers what its `$ref`s point at. Maps
+saved by 0.5.0 or earlier didn't, so the first diff against one says so and
+reports those tools as changed; check them once and save a new map.
 Drop it in CI to catch a vendor's breaking change before your agents do. See
 [Overlays → binding](overlays.md#binding-safely-against-upstream-drift).
 
@@ -108,7 +112,9 @@ before `serve --http` takes traffic, and after any change to `scopes:` or
 - `warnings` — each way the deployment is more open than it may look: no scope
   rules, report-only scopes or limits, no caller identity, `allow_anonymous`
   granting tools, limits that key on the connection, no audit log, an unsigned
-  one, an authorizer that is report-only or fail-open.
+  one, an authorizer that is report-only or fail-open, `trusted_headers` without
+  client certificates, bearer tokens accepted for any audience, introspection
+  that fails open, and a scope that grants a composite but not its step tools.
 
 ```sh
 minmcp access --config examples/enterprise.yaml
@@ -127,22 +133,28 @@ rather than at the reader:
 
 | rule | fires on |
 |---|---|
-| `hidden_text` | Zero-width characters, bidi overrides, or tag characters in a name or description — a human reviewer reads one thing, the model another |
+| `hidden_text` | Zero-width characters, bidi overrides, or tag characters in a name or in any of the text below — a human reviewer reads one thing, the model another |
 | `model_directed_instruction` | Phrases that instruct rather than describe: "ignore previous instructions", "do not tell the user", "before using this tool…" |
 | `secret_solicitation` | A local credential artifact a remote tool cannot need — `~/.ssh/id_rsa`, `.aws/credentials`, `.env file` |
 
 These same three rules run at **startup** under
 [`poisoning_policy`](configuration.md), which is what the server does about them
 — `warn` (default) names each flagged tool and serves it anyway, `strict`
-refuses to start, `off` skips the check. The startup check resolves no schemas
-(the rules read only the name and description), so unlike `minmcp lint` it is
-cheap enough to run on every start.
+refuses to start, `off` skips the check. The startup check resolves no schemas,
+so unlike `minmcp lint` it is cheap enough to run on every start; the cost is
+that only `lint` sees text behind a spec's `$ref`.
 
-They are matched on the definition alone, so they catch a poisoned *description*
+They read all the text a definition puts in front of the model: the tool's name,
+description and title, its annotations, and the names and descriptions of its
+parameters and output fields. Values (enums, examples, defaults) are data and are
+not read.
+
+They are matched on the definition alone, so they catch a poisoned *definition*
 — not a poisoned *response*, and not argument-level exfiltration. That boundary
 is deliberate: min-mcp is a proxy, not a guardrail product. The rules are tuned
-against real specs rather than intuition — on Stripe (589 ops) and GitHub (1,216
-ops) all three fire **zero** times. Matching credential *nouns* instead of
+against real specs rather than intuition — on six (Stripe, GitHub, Kubernetes,
+NetBox, Zoom and Vimeo; 4,181 operations, every `$ref` resolved) all three fire
+**zero** times. Matching credential *nouns* instead of
 artifacts flagged 18 GitHub tools, every one a false positive (its PAT-grant and
 Actions environment-variable endpoints), which is why the rule matches paths.
 
@@ -207,3 +219,9 @@ minmcp call --config myconfig.yaml stripe.GetCharges \
 
 Composite tools ([workflows](composites.md)) are called the same way, by their
 `id`.
+
+The **exit code is the tool's verdict**: 1 if the result is an error (the
+upstream's own, a refused call, a failed composite), 0 otherwise. The error is
+still printed on stdout, since it is the result. `--json` prints the whole MCP
+result (`content`, `isError`, `structuredContent`) as one object for a script to
+read.

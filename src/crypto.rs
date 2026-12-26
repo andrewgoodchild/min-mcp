@@ -13,6 +13,17 @@
 //! test, and a provider installed only there leaves every test — and any other
 //! entry point — panicking on the first client it builds.
 
+/// The one place the provider is chosen.
+///
+/// rustls 0.23.48 deprecated this constructor because `ring` has no
+/// post-quantum key exchange. That is a real limit, and accepted: the
+/// alternative rustls offers is `aws-lc-rs`, the C build described above.
+/// Allowed here and nowhere else, so revisiting the choice is one edit.
+#[allow(deprecated)]
+pub fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Install `ring` as the process default, once. Idempotent and thread-safe.
 ///
 /// A second call, or a provider another crate already installed, is fine: any
@@ -21,6 +32,6 @@
 pub fn install_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = provider().install_default();
     });
 }

@@ -86,7 +86,14 @@ pub(super) fn preflight_walk(container: &Value, args: &Value, prefix: &str) -> O
         }
         if pschema.get("type").and_then(Value::as_str) == Some("object") {
             if let Some(inner) = preflight_walk(pschema, v, &path) {
-                return Some(inner);
+                if v.is_object() {
+                    return Some(inner);
+                }
+                // Not an object at all: naming a field missing INSIDE it would
+                // send the agent looking for the wrong thing.
+                let mut e = structured_field_error(container, name, &path, "expected_object")?;
+                e["fix"] = json!(format!("send {path} as a JSON object, then retry"));
+                return Some(e);
             }
         }
     }

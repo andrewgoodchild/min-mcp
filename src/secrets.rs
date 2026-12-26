@@ -38,8 +38,10 @@ pub struct Secrets {
 }
 
 struct Vault {
-    /// Behind a mutex so a re-login (which swaps the token) is single-flight.
-    client: tokio::sync::Mutex<VaultClient>,
+    /// Shared by reads; held exclusively only to log in again, which swaps the
+    /// token. The count is how many logins there have been, so of several reads
+    /// refused under one token only the first replaces it.
+    client: tokio::sync::RwLock<(VaultClient, u64)>,
     mount: String,
     /// How to log in again when the token is rejected; None for a static token.
     login: Option<VaultLogin>,
@@ -89,8 +91,11 @@ fn env_ref(reference: &str, name: &str) -> Result<SecretString> {
         .map_err(|_| anyhow!("env var {name} referenced as ${{{reference}}} in the config is not set"))
 }
 
-fn file_ref(reference: &str, path: &str) -> Result<SecretString> {
-    let text = std::fs::read_to_string(path)
+async fn file_ref(reference: &str, path: &str) -> Result<SecretString> {
+    // async: a `user_supplied` file is read on every call, and a mount can be
+    // a network filesystem
+    let text = tokio::fs::read_to_string(path)
+        .await
         .with_context(|| format!("reading secret file {path} (${{{reference}}})"))?;
     // mounted secrets often end in a newline that is not part of the value
     Ok(SecretString::from(text.trim_end_matches(['\n', '\r']).to_string()))
@@ -144,9 +149,8 @@ impl Secrets {
     }
 
     /// Expand every `${…}` in `template`. The result usually IS a secret (a
-    /// header value, a key) — callers store it as a `SecretString` where it
-    /// lives longer than the request that uses it.
-    pub async fn expand(&self, template: &str) -> Result<String> {
+    /// header value, a key), so it comes back as one.
+    pub async fn expand(&self, template: &str) -> Result<SecretString> {
         let mut out = String::with_capacity(template.len());
         for p in pieces(template)? {
             match p {
@@ -154,7 +158,7 @@ impl Secrets {
                 Piece::Ref(r) => out.push_str(self.resolve_ref(r).await?.expose_secret()),
             }
         }
-        Ok(out)
+        Ok(SecretString::from(out))
     }
 
     /// Resolve one reference — the text inside `${…}`, or a `user_supplied`
@@ -162,7 +166,7 @@ impl Secrets {
     pub async fn resolve_ref(&self, reference: &str) -> Result<SecretString> {
         match scheme_and_arg(reference) {
             ("env", name) => env_ref(reference, name),
-            ("file", path) => file_ref(reference, path),
+            ("file", path) => file_ref(reference, path).await,
             ("vault", arg) => self.vault_ref(arg).await,
             (other, _) => bail!(
                 "unknown secret scheme {other:?} in ${{{reference}}} (env, file, or vault)"
@@ -251,20 +255,29 @@ impl Vault {
             ),
             None => {}
         }
-        Ok(Vault { client: tokio::sync::Mutex::new(client), mount: cfg.mount.clone(), login })
+        Ok(Vault { client: tokio::sync::RwLock::new((client, 0)), mount: cfg.mount.clone(), login })
     }
 
     async fn read(&self, path: &str, field: &str) -> Result<SecretString> {
         use vaultrs::error::ClientError;
-        let mut client = self.client.lock().await;
-        let read = vaultrs::kv2::read::<HashMap<String, Value>>(&*client, &self.mount, path).await;
+        let (read, seen) = {
+            let guard = self.client.read().await;
+            let (client, logins) = &*guard;
+            (vaultrs::kv2::read::<HashMap<String, Value>>(client, &self.mount, path).await, *logins)
+        };
         let data = match (read, &self.login) {
             (Ok(d), _) => d,
             // token expired or revoked: log in again once, then retry
             (Err(ClientError::APIError { code: 403, .. }), Some(l)) => {
-                crate::log_warn!("Vault rejected the token (403); logging in again");
-                l.apply(&mut client).await?;
-                vaultrs::kv2::read::<HashMap<String, Value>>(&*client, &self.mount, path)
+                let mut guard = self.client.write().await;
+                let (client, logins) = &mut *guard;
+                if *logins == seen {
+                    crate::log_warn!("Vault rejected the token (403); logging in again");
+                    l.apply(client).await?;
+                    *logins += 1;
+                }
+                let guard = guard.downgrade();
+                vaultrs::kv2::read::<HashMap<String, Value>>(&guard.0, &self.mount, path)
                     .await
                     .with_context(|| format!("reading Vault secret {}/{path} after re-login", self.mount))?
             }
@@ -295,7 +308,8 @@ impl VaultLogin {
                     .context("Vault AppRole login")?
             }
             VaultLogin::Kubernetes { mount, role, jwt_path } => {
-                let jwt = std::fs::read_to_string(jwt_path)
+                let jwt = tokio::fs::read_to_string(jwt_path)
+                    .await
                     .with_context(|| format!("reading the service-account JWT at {jwt_path}"))?;
                 vaultrs::auth::kubernetes::login(&*client, mount, role, jwt.trim())
                     .await
@@ -332,7 +346,7 @@ mod tests {
         std::fs::write(&p, "s3cr3t\n").unwrap();
         let s = Secrets::env_only();
         let out = s.expand(&format!("Bearer ${{file:{}}}", p.display())).await.unwrap();
-        assert_eq!(out, "Bearer s3cr3t", "trailing newline is not part of the value");
+        assert_eq!(out.expose_secret(), "Bearer s3cr3t", "trailing newline is not part of the value");
         assert!(s.expand("${file:/nonexistent/minmcp/secret}").await.is_err());
         let _ = std::fs::remove_file(&p);
     }
@@ -410,7 +424,7 @@ mod tests {
         let (auth, var) = token_auth("read");
         let s = Secrets::from_config(&vault_cfg(srv.url(), auth));
 
-        assert_eq!(s.expand("${vault:acme/prod#api_key}").await.unwrap(), "sk-live-1");
+        assert_eq!(s.expand("${vault:acme/prod#api_key}").await.unwrap().expose_secret(), "sk-live-1");
         // The path is the KV v2 data path under the configured mount.
         let read = srv.seen().into_iter().find(|r| r.method == "GET").expect("a KV read");
         // (vaultrs appends an empty query string, hence the trim.)
@@ -445,7 +459,7 @@ mod tests {
         let (auth, var) = token_auth("cache");
         let s = Secrets::from_config(&vault_cfg(srv.url(), auth));
         for _ in 0..3 {
-            assert_eq!(s.expand("${vault:a/b#k}").await.unwrap(), "v");
+            assert_eq!(s.expand("${vault:a/b#k}").await.unwrap().expose_secret(), "v");
         }
         let reads = srv.seen().iter().filter(|r| r.method == "GET").count();
         assert_eq!(reads, 1, "three resolutions of one reference should read Vault once");
@@ -471,7 +485,7 @@ mod tests {
             kubernetes: None,
         };
         let s = Secrets::from_config(&vault_cfg(srv.url(), auth));
-        assert_eq!(s.expand("${vault:a/b#k}").await.unwrap(), "from-approle");
+        assert_eq!(s.expand("${vault:a/b#k}").await.unwrap().expose_secret(), "from-approle");
 
         let seen = srv.seen();
         let login = seen.iter().find(|r| r.path.contains("login")).expect("a login");
@@ -504,7 +518,7 @@ mod tests {
             }),
         };
         let s = Secrets::from_config(&vault_cfg(srv.url(), auth));
-        assert_eq!(s.expand("${vault:a/b#k}").await.unwrap(), "from-k8s");
+        assert_eq!(s.expand("${vault:a/b#k}").await.unwrap().expose_secret(), "from-k8s");
 
         let seen = srv.seen();
         let login = seen.iter().find(|r| r.path.contains("login")).expect("a login");
@@ -542,7 +556,7 @@ mod tests {
             kubernetes: None,
         };
         let s = Secrets::from_config(&vault_cfg(srv.url(), auth));
-        assert_eq!(s.expand("${vault:a/b#k}").await.unwrap(), "after-relogin", "a 403 should recover");
+        assert_eq!(s.expand("${vault:a/b#k}").await.unwrap().expose_secret(), "after-relogin", "a 403 should recover");
 
         // Exactly two logins: the one at connect, and the one after the 403.
         let logins = srv.seen().iter().filter(|r| r.path.contains("login")).count();
@@ -595,7 +609,7 @@ mod tests {
         .unwrap();
         let lazy = Secrets::from_config(&cfg);
         std::env::set_var("MINMCP_TEST_LAZY", "ok");
-        assert_eq!(lazy.expand("${MINMCP_TEST_LAZY}").await.unwrap(), "ok");
+        assert_eq!(lazy.expand("${MINMCP_TEST_LAZY}").await.unwrap().expose_secret(), "ok");
         std::env::remove_var("MINMCP_TEST_LAZY");
         let e = s.expand("${vault:no-field-separator}").await.unwrap_err();
         assert!(format!("{e:#}").contains("path#field"), "{e:#}");

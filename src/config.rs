@@ -59,6 +59,8 @@ pub struct UpstreamConfig {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Variables set on the child, on top of min-mcp's own environment. Values
+    /// may be `${…}` references, resolved once at startup.
     #[serde(default)]
     pub env: HashMap<String, String>,
 
@@ -381,7 +383,8 @@ pub struct Paginate {
     /// it's true. Omit to page until the cursor is empty/null.
     #[serde(default)]
     pub more: Option<String>,
-    /// Safety cap on pages fetched (default 10).
+    /// Safety cap on pages fetched (default 10). A list cut off here says so and
+    /// keeps its cursor, so the agent can carry on from it.
     #[serde(default = "default_max_pages")]
     pub max_pages: usize,
 }
@@ -656,11 +659,8 @@ pub struct Overlay {
     pub verify: Vec<VerifyCheck>,
     /// Auto-follow pagination and concatenate results (spec upstreams).
     ///
-    /// KNOWN LIMIT: combined with a `{{hash}}` header this reuses page 1's key
-    /// on every follow-up page (headers resolve once per call). Against an
-    /// idempotency-honouring API that replays page 1, the non-advancing-cursor
-    /// guard then ends pagination with page 1 only. Don't combine the two; a
-    /// per-page re-resolution is tracked as future work.
+    /// Overlay `headers` are resolved afresh for each page: `{{uuid}}` and the
+    /// clock differ, and `{{hash}}` covers the page's cursor.
     #[serde(default)]
     pub paginate: Option<Paginate>,
     /// Per-tool preflight override: `false` disables local schema validation for
@@ -786,7 +786,8 @@ pub struct Auth {
     /// RS256 public key read from a PEM file (path relative to the config).
     #[serde(default)]
     pub jwt_public_key_file: Option<String>,
-    /// JWKS endpoint; keys fetched once at startup, selected by the token `kid`.
+    /// JWKS endpoint; keys are selected by the token's `kid`, fetched at startup
+    /// and again on an unknown `kid` or every 10 minutes.
     #[serde(default)]
     pub jwks_url: Option<String>,
     /// Claim the caller's scopes are read from (OAuth `scope` by default).
@@ -858,6 +859,12 @@ pub struct HttpConfig {
     /// See [`HttpLimits`].
     #[serde(default)]
     pub limits: HttpLimits,
+    /// Browser origins to accept besides loopback ones, where `Origin` is
+    /// checked at all (it isn't on a remote bind whose requests must
+    /// authenticate). Scheme and host, port optional: `https://app.example.com`.
+    /// `null` admits every sandboxed iframe and `file://` page on the machine.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
 }
 
 /// Server certificate, key, and optionally the CA that client certificates must
@@ -900,13 +907,19 @@ pub struct HttpLimits {
     /// is released when the response future resolves, and an SSE reply resolves
     /// before the tool runs. See the note in `rmcp_serve::serve_http`.
     pub max_in_flight: usize,
+    /// Most connections open at once; past it a new one waits to be accepted.
+    /// Unset means no bound. This is the cap on file descriptors and TLS
+    /// handshakes, which a request limit never sees. A client holds a connection
+    /// for as long as it listens for server messages, so leave room for one or
+    /// two per client.
+    pub max_connections: Option<usize>,
 }
 
 // Not derived: a derived Default would give 0 for both, and 0 means "refuse
 // every request" / "never issue a permit" rather than "unset".
 impl Default for HttpLimits {
     fn default() -> Self {
-        HttpLimits { max_body_bytes: 1024 * 1024, max_in_flight: 256 }
+        HttpLimits { max_body_bytes: 1024 * 1024, max_in_flight: 256, max_connections: None }
     }
 }
 
@@ -1204,6 +1217,9 @@ impl Config {
             if let Some(key) = &mut cfg.auth.jwt_public_key_file {
                 resolve_rel(&base, key);
             }
+            if let Some(ca) = cfg.secrets.vault.as_mut().and_then(|v| v.ca_cert.as_mut()) {
+                resolve_rel(&base, ca);
+            }
             if let Some(log) = &mut cfg.log_file {
                 // `stderr` is a sentinel, not a path.
                 if log != "stderr" {
@@ -1311,6 +1327,14 @@ impl Config {
             ),
             _ => {}
         }
+        if let Some(n) = self.http.limits.max_connections {
+            if n == 0 || n > tokio::sync::Semaphore::MAX_PERMITS {
+                anyhow::bail!(
+                    "http.limits.max_connections must be between 1 and {}. Omit the field for no bound.",
+                    tokio::sync::Semaphore::MAX_PERMITS
+                );
+            }
+        }
         if self.auth.allow_anonymous && !self.auth.has_verifier() && self.auth.trusted_headers.is_none() {
             anyhow::bail!(
                 "auth.allow_anonymous is set but no caller identity is configured (a JWT verifier \
@@ -1348,6 +1372,13 @@ impl Config {
                 anyhow::bail!(
                     "duplicate overlay for tool {:?}: only one would apply (last wins, \
                      silently). Merge them into one entry.",
+                    o.tool
+                );
+            }
+            if let Some(program) = o.response.jq.as_deref().filter(|p| !crate::jq::check(p)) {
+                anyhow::bail!(
+                    "overlay for {:?}: response.jq is not a valid jq program: {program:?}. It would \
+                     be skipped on every call, leaving responses as the upstream sent them.",
                     o.tool
                 );
             }
@@ -1785,5 +1816,34 @@ overlays:
             "upstreams: [{name: s, command: x}]\nhttp:\n  limits:\n    max_body: 10\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_broken_jq_program_is_refused_at_load() {
+        let yaml = |p: &str| format!("upstreams: []\noverlays:\n  - tool: a.b\n    response: {{jq: {p:?}}}\n");
+        assert!(Config::from_yaml(&yaml("del(.secret)")).is_ok());
+        for bad in ["del(.secret", "no_such_filter(.x)"] {
+            let e = Config::from_yaml(&yaml(bad)).unwrap_err().to_string();
+            assert!(e.contains("a.b") && e.contains("jq"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_vault_ca_is_found_beside_the_config() {
+        let dir = std::env::temp_dir().join(format!("minmcp_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.yaml");
+        std::fs::write(&path, "upstreams: []\nsecrets:\n  vault: {address: \"https://v\", ca_cert: ca.pem}\n").unwrap();
+        let c = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(c.secrets.vault.unwrap().ca_cert.as_deref(), dir.join("ca.pem").to_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connection_cap_must_admit_somebody() {
+        let yaml = |n: &str| format!("upstreams: []\nhttp:\n  limits: {{max_connections: {n}}}\n");
+        assert!(Config::from_yaml(&yaml("0")).is_err());
+        assert_eq!(cfg(&yaml("9")).http.limits.max_connections, Some(9));
+        assert_eq!(cfg("upstreams: []\n").http.limits.max_connections, None, "unbounded unless asked");
     }
 }
