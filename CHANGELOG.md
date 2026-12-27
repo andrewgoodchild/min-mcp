@@ -6,6 +6,8 @@ All notable changes to min-mcp. Format loosely follows
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-27
+
 ### Added
 
 - **Composite steps can retry reads.** `retries: 2` on a step calls it again when no answer came,
