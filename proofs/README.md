@@ -11,6 +11,8 @@ translate them to [Lean](https://lean-lang.org), and Lean checks the theorems.
 | [`scope_core.rs`](../src/scope_core.rs) | which tools a caller's scopes grant | [`scopes/`](scopes/proofs/lean/Scopes/Verification/Theorems.lean) |
 | [`gate_core.rs`](../src/gate_core.rs) | whether a tool call may go to an upstream at all | [`gate/`](gate/proofs/lean/Gate/Verification/Theorems.lean) |
 | [`write_core.rs`](../src/write_core.rs) | which writes may not be sent again yet (`lost_write_hold_s`) | [`writes/`](writes/proofs/lean/Writes/Verification/Theorems.lean) |
+| [`limit_core.rs`](../src/limit_core.rs) | whether a rate limit has a call left | [`limits/`](limits/proofs/lean/Limits/Verification/Theorems.lean) |
+| [`breaker_core.rs`](../src/breaker_core.rs) | whether a tool's circuit breaker lets a call out | [`breaker/`](breaker/proofs/lean/Breaker/Verification/Theorems.lean) |
 
 ## The audit log
 
@@ -105,6 +107,35 @@ Not proved:
   copies of min-mcp don't know of each other's. Nor can it know of a repeat that a client, a
   gateway or the upstream makes itself. An HTTP MCP server that answers 404 to say it has forgotten the
   session gets the call once more, as MCP asks: it didn't take the first.
+
+## Rate limits
+
+For one bucket, and any calls, refusals and refunds, overlapping in any way:
+
+| Theorem | In words |
+|---|---|
+| `the_limit_holds` | Over any stretch of time, the calls let through, less those given back, are at most `calls`, and `calls` more for each `per_s` that goes by. |
+| `waiting_is_enough` | A caller that waits as long as it was told gets through, if no other call went first. |
+| `an_idle_bucket_is_as_new` | A bucket that counts as idle can be forgotten: a new one does just the same. |
+| `a_new_bucket_has_all_its_calls` | It starts full. |
+| `take_returns`, `refund_returns` | Both always answer: no panic, no overflow. |
+
+Not proved: that every call asks, that the right bucket is asked, or the map of buckets in
+`surface/ratelimit.rs`. If more than 10,000 are in use at once, all are dropped and start again
+full. They are in memory: a restart fills them, and copies of min-mcp don't share them.
+
+## The circuit breaker
+
+| Theorem | In words |
+|---|---|
+| `open_lets_nothing_out` | While it is open, every call is blocked. |
+| `opens_after_failures` | Enough failures in a row open it for the whole cooldown. |
+| `one_probe_at_a_time` | After the cooldown one call goes out. The next is blocked until that one reports back, or for three minutes. |
+| `a_failed_probe_reopens`, `success_closes` | What that call finds out is acted on. |
+| `never_stuck` | Whatever happened before, once the cooldown is over and any probe has had its time, a call goes out. |
+| `returns` | It always answers: no panic, no overflow. |
+
+Not proved: that the result of each call is passed on, which is in `surface/dispatch.rs`.
 
 ## What you trust
 

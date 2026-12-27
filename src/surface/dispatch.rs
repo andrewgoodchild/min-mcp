@@ -197,11 +197,11 @@ impl Surface {
                 // Circuit breaker: refuse locally while open — an agent must not
                 // burn turns re-calling a tool that fails identically (law 6,
                 // made structural). A cache hit above never reaches this gate.
-                if let Some(b) = breaker_cfg {
+                if breaker_cfg.is_some() {
                     let decision = lock(&self.breakers)
                         .entry(tool_id.to_string())
                         .or_default()
-                        .check(b, Instant::now());
+                        .check(Instant::now());
                     match decision {
                         breaker::Decision::Block { failures, retry_in_s } => {
                             self.log_event(caller, "breaker", json!({"tool_id": tool_id, "state": "open"}));
@@ -507,10 +507,10 @@ impl Surface {
                 )
             }),
         ];
-        let mut charged: Vec<(&String, crate::config::Limit)> = Vec::new();
+        let mut charged: Vec<&String> = Vec::new();
         for (key, limit, message, enforced) in tiers.iter().flatten() {
             let Err(retry_in_s) = self.limits.take(key, *limit, now) else {
-                charged.push((key, *limit));
+                charged.push(key);
                 continue;
             };
             // Report-only: the bucket behaves exactly as it would enforced (a
@@ -524,8 +524,8 @@ impl Surface {
                 );
                 continue;
             }
-            for (k, l) in charged {
-                self.limits.refund(k, l, now);
+            for k in charged {
+                self.limits.refund(k, now);
             }
             return Some((message.clone(), retry_in_s));
         }
