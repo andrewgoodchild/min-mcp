@@ -4,6 +4,7 @@ theorems say what holds when a call returns, so they'd say little without this. 
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
 open RustM ControlFlow Error
+open proofs
 
 namespace audit
 

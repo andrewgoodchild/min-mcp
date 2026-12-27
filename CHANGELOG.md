@@ -62,6 +62,8 @@ All notable changes to min-mcp. Format loosely follows
   `audit-verify` accepts is translated to Lean and checked there: a log min-mcp wrote passes,
   and one that passes was not changed, reordered or cut in the middle, assuming HMAC-SHA256
   can't be forged. See `proofs/README.md` for the rest of what is assumed.
+- **Scope rules are proved too**: a tool is let through exactly when a rule grants it to a scope
+  the caller holds, for any rules and scopes. No behavior changes.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the

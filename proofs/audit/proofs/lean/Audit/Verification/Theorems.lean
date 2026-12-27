@@ -10,6 +10,7 @@ section 3. Lean checks the rest. -/
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
 open RustM ControlFlow Error
+open proofs
 
 namespace audit
 

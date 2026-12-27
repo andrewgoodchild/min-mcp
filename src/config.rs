@@ -1427,13 +1427,7 @@ impl Config {
     /// Is `tool_id` visible to a caller holding `granted` scopes?
     /// No rules configured => everything visible (opt-in security).
     pub fn allowed(&self, tool_id: &str, granted: &[String]) -> bool {
-        if self.scopes.rules.is_empty() {
-            return true;
-        }
-        self.scopes.rules.iter().any(|rule| {
-            granted.iter().any(|g| g == &rule.scope)
-                && rule.tools.iter().any(|p| pattern_match(p, tool_id))
-        })
+        crate::scope_core::allowed(&Held { rules: &self.scopes.rules, granted }, tool_id.as_bytes())
     }
 
     /// Build the tool_id -> overlay index (call after populating `overlays`).
@@ -1452,12 +1446,36 @@ impl Config {
     }
 }
 
+/// The rules and one caller's scopes, as the proved core reads them.
+struct Held<'a> {
+    rules: &'a [ScopeRule],
+    granted: &'a [String],
+}
+
+impl crate::scope_core::Policy for Held<'_> {
+    fn rules(&self) -> usize {
+        self.rules.len()
+    }
+    fn scope(&self, rule: usize) -> &[u8] {
+        self.rules[rule].scope.as_bytes()
+    }
+    fn patterns(&self, rule: usize) -> usize {
+        self.rules[rule].tools.len()
+    }
+    fn pattern(&self, rule: usize, i: usize) -> &[u8] {
+        self.rules[rule].tools[i].as_bytes()
+    }
+    fn held(&self) -> usize {
+        self.granted.len()
+    }
+    fn holds(&self, i: usize) -> &[u8] {
+        self.granted[i].as_bytes()
+    }
+}
+
 /// Exact match, or prefix match when the pattern ends with `*`.
 pub fn pattern_match(pattern: &str, value: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => value.starts_with(prefix),
-        None => pattern == value,
-    }
+    crate::scope_core::matches(pattern.as_bytes(), value.as_bytes())
 }
 
 /// A filter pattern matches a tool. A bare word (no `.`, no `*`) targets a whole

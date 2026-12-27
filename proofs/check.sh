@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Translates src/audit_core.rs to Lean again, checks that the result is what is
+# Translates each proved Rust file to Lean again, checks that the result is what is
 # committed, and checks every proof. Run setup.sh once before.
+# usage: check.sh [name ...], where a name is a folder here, such as `scopes`.
 set -euo pipefail
 cd "$(dirname "$0")"
 . ./env.sh
-cd audit
-before=$(cat proofs/lean/Audit/Extraction/*.lean | shasum -a 256)
-cargo-hax hax into lean
-[ "$before" = "$(cat proofs/lean/Audit/Extraction/*.lean | shasum -a 256)" ] ||
-  echo "NOTE: src/audit_core.rs has changed since it was last translated; commit the new translation."
-cd proofs/lean
-lake build
+[ $# -gt 0 ] || set -- $(for f in */Cargo.toml; do dirname "$f"; done)
+stale=0
+for name in "$@"; do
+  sum() { cat "$name"/proofs/lean/*/Extraction/*.lean | shasum -a 256; }
+  before=$(sum)
+  (cd "$name" && cargo-hax hax into lean)
+  [ "$before" = "$(sum)" ] || { stale=1; echo "NOTE: the Rust behind $name has changed since it was last translated; commit the new translation."; }
+  (cd "$name/proofs/lean" && lake build)
+done
 echo "All theorems checked."
+[ -z "${CI:-}" ] || exit $stale

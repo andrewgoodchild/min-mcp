@@ -1,6 +1,7 @@
 name = "audit"
 version = "0.1.0"
 defaultTargets = ["Audit"]
+packagesDir = "../../../.tools/packages"
 
 [[lean_lib]]
 name = "Audit"
@@ -15,3 +16,7 @@ subDir = "backends/lean"
 name = "hax"
 git = "https://github.com/cryspen/hax-lean"
 rev = "v0.3.46"
+
+[[require]]
+name = "common"
+path = "../../../common"

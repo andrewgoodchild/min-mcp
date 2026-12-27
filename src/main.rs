@@ -23,6 +23,7 @@ mod oauth;
 mod project;
 mod redirect;
 mod rmcp_serve;
+mod scope_core;
 mod secrets;
 mod spec;
 mod sync;
