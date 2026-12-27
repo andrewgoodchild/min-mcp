@@ -1,0 +1,6 @@
+import Workflows.Verification.Theorems
+
+#only_standard_axioms workflows.every_run_ends workflows.can_always_finish workflows.finishes_cleanly
+  workflows.no_dead_steps workflows.steps_run_in_order workflows.nothing_runs_after_a_failure
+  workflows.a_write_is_sent_once workflows.stops_where_it_says workflows.safe_means_safe
+  workflows.repeats_means_repeats workflows.next_returns workflows.report_returns workflows.run_again_returns

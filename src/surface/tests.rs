@@ -1368,15 +1368,22 @@ fn mcp_result_shaped_like_an_envelope_is_not_unwrapped() {
 fn a_composite_failure_only_calls_a_rerun_safe_when_it_is() {
     use super::workflow::workflow_failure;
     use crate::backend::Reach;
+    use crate::workflow_core::{Next, Outcome, Run, Step};
     let wf: crate::config::Workflow = serde_yaml::from_str(
         "id: w\ndescription: d\nsteps:\n  - {id: a, tool: u.A, output: {id: id}}\n  - {id: b, tool: u.B}\n  - {id: c, tool: u.C}\n",
     )
     .unwrap();
     let outs: HashMap<String, Value> = [("a.id".to_string(), json!("a_1"))].into();
-    // `a_effect` is what step a did; step b (the failed one) writes
-    let report = |a_effect: &'static str, reach| {
-        workflow_failure(&wf, 1, "e", reach, &outs, |t| if t == "u.A" { a_effect } else { "write" })
+    let fail = |failed: usize, reach, writes: &[bool]| {
+        let steps = writes.iter().map(|&writes| Step { writes, retries: 0 }).collect();
+        let mut run = Run::new(steps);
+        (0..failed).for_each(|_| run.report(Outcome::Done));
+        run.report(if reach == Reach::NoAnswer { Outcome::Lost } else { Outcome::Failed });
+        assert!(matches!(run.next(), Next::Stopped(i) if i == failed));
+        workflow_failure(&wf, failed, "e", reach, &outs, writes, run.run_again())
     };
+    // `a_effect` is what step a did; step b (the failed one) writes
+    let report = |a_effect: &'static str, reach| fail(1, reach, &[a_effect == "write", true, true]);
     let fix = |a_effect, reach| report(a_effect, reach)["fix"].as_str().unwrap().to_string();
     // only reads ran and the failed step definitely failed → safe to re-run
     assert!(fix("read", Reach::Answered).contains("repeats no effect"));
@@ -1392,7 +1399,7 @@ fn a_composite_failure_only_calls_a_rerun_safe_when_it_is() {
     assert_eq!(r["failed_step"]["outcome"], "unknown");
     assert_eq!(r["not_run"], json!([{"step": "c", "tool": "u.C"}]));
     // an unanswered READ is no reason to hold back
-    let wf_read = workflow_failure(&wf, 0, "e", Reach::NoAnswer, &outs, |_| "read");
+    let wf_read = fail(0, Reach::NoAnswer, &[false; 3]);
     assert!(wf_read["fix"].as_str().unwrap().contains("repeats no effect"));
 }
 
@@ -2386,6 +2393,47 @@ async fn a_write_whose_caller_hung_up_stays_held() {
     assert!(gave_up.is_err());
     assert!(pay(&s, 1).await.contains("WRITE_IN_DOUBT"));
     assert_eq!(srv.hits(), 1);
+}
+
+/// Runs a composite of `look` (a read) and then `pay`, both with retries.
+/// Returns the methods the upstream saw, and the result.
+async fn look_then_pay(
+    name: &str,
+    reply: impl Fn(usize, &crate::testserver::Received) -> crate::testserver::Reply + Send + Sync + 'static,
+) -> (Vec<String>, String) {
+    let top = "workflows:\n  - id: api.flow\n    steps:\n      - {id: look, tool: api.look, retries: 2}\n      \
+        - {id: pay, tool: api.pay, input: {body: {amount: 1}}, retries: 2}\n";
+    let (srv, s) = pay_surface(name, reply, top).await;
+    let r = s.call(&anon(), "call_tool", json!({"tool_id": "api.flow", "arguments": {}})).await.unwrap();
+    (srv.seen().iter().map(|r| r.method.clone()).collect(), result_text(&r).to_string())
+}
+
+#[tokio::test]
+async fn a_composite_stopped_by_a_held_write_is_not_called_safe_to_rerun() {
+    use crate::testserver::Reply;
+    let top = format!("{HOLD}workflows:\n  - id: api.flow\n    steps: [{{id: pay, tool: api.pay, input: {{body: {{amount: 1}}}}}}]\n");
+    let (srv, s) = pay_surface("heldflow", |_, _| Reply::json("{}").with_status(504), &top).await;
+    pay(&s, 1).await; // it may have happened
+    let r = s.call(&anon(), "call_tool", json!({"tool_id": "api.flow", "arguments": {}})).await.unwrap();
+    let text = result_text(&r);
+    assert!(text.contains("WRITE_IN_DOUBT") && !text.contains("repeats no effect"), "{text}");
+    assert!(text.contains("\"outcome\":\"unknown\"") && srv.hits() == 1, "{text}");
+}
+
+#[tokio::test]
+async fn a_composite_repeats_a_lost_read_and_never_a_write() {
+    use crate::testserver::Reply;
+    let (seen, text) = look_then_pay("flow1", |n, _| Reply::json("{}").with_status(if n <= 2 { 502 } else { 200 })).await;
+    assert_eq!((seen.join(" "), text.as_str()), ("GET GET GET POST".into(), "{}"));
+    // the read is given up on after its two retries, and the write never goes
+    let (seen, text) = look_then_pay("flow2", |_, _| Reply::json("{}").with_status(502)).await;
+    assert!(seen.join(" ") == "GET GET GET" && text.contains("repeats no effect"), "{seen:?} {text}");
+    // an answer is an answer, though it is an error
+    let (seen, _) = look_then_pay("flow3", |_, _| Reply::json("{}").with_status(404)).await;
+    assert_eq!(seen.join(" "), "GET");
+    // the write may have happened
+    let (seen, text) = look_then_pay("flow4", |n, _| Reply::json("{}").with_status(if n == 1 { 200 } else { 502 })).await;
+    assert!(seen.join(" ") == "GET POST" && text.contains("until the failed step's state is known"), "{seen:?} {text}");
 }
 
 #[tokio::test]

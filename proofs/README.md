@@ -14,6 +14,7 @@ translate them to [Lean](https://lean-lang.org), and Lean checks the theorems.
 | [`limit_core.rs`](../src/limit_core.rs) | whether a rate limit has a call left | [`limits/`](limits/proofs/lean/Limits/Verification/Theorems.lean) |
 | [`breaker_core.rs`](../src/breaker_core.rs) | whether a tool's circuit breaker lets a call out | [`breaker/`](breaker/proofs/lean/Breaker/Verification/Theorems.lean) |
 | [`cache_core.rs`](../src/cache_core.rs) | which answers the read cache may give again | [`reads/`](reads/proofs/lean/Reads/Verification/Theorems.lean) |
+| [`workflow_core.rs`](../src/workflow_core.rs) | what a composite does next | [`workflows/`](workflows/proofs/lean/Workflows/Verification/Theorems.lean) |
 
 ## The audit log
 
@@ -153,6 +154,32 @@ For any reads and writes, overlapping in any way:
 count: for a change made any other way, or a tool that says it only reads and doesn't, the time
 limit is all there is. Not proved: that every write is reported, which is in
 `surface/dispatch.rs`.
+
+## Composites
+
+For any steps, and whatever the upstreams answer:
+
+| Theorem | In words |
+|---|---|
+| `every_run_ends` | A run makes at most one call for each step, and one more for each retry the step allows. |
+| `can_always_finish` | Wherever a run has got to, unless it has stopped, it can still finish. |
+| `finishes_cleanly` | When it finishes, every step is done, once each and in order, and no write is in doubt. |
+| `no_dead_steps` | Every step is called in some run. |
+| `steps_run_in_order` | When a step is called, just those before it are done. |
+| `nothing_runs_after_a_failure` | A step that failed, or a write that was not answered, is the last call. |
+| `a_write_is_sent_once` | No write is sent twice in a run, whatever its `retries`. |
+| `safe_means_safe`, `repeats_means_repeats`, `stops_where_it_says` | The report is right: "repeats no effect" is said just when no write was done or left in doubt. |
+| `next_returns`, `report_returns`, `run_again_returns` | They always answer: no panic, no overflow. |
+
+The second to fourth are the three parts of *soundness* for workflow nets, a kind of Petri net
+(van der Aalst, van Hee, ter Hofstede and others,
+[Soundness of workflow nets: classification, decidability, and analysis](https://link.springer.com/article/10.1007/s00165-010-0161-4)).
+A composite is a straight line, the simplest such net.
+
+"Ends" counts calls, not time: each call must itself end. A `timeout_s` sees to that. "Write" is any
+tool its upstream doesn't mark read-only, as listed when the run began, and an answer that is an
+error counts as "nothing happened". Not proved: that a step gets the right arguments, or anything
+about a second run.
 
 ## What you trust
 

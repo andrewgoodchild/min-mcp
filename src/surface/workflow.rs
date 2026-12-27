@@ -1,6 +1,13 @@
-//! Composite workflows: linear step chains run as one tool call.
+//! Composite workflows: linear step chains run as one tool call. Which step
+//! runs next, and whether to run one again, is in `workflow_core`, and is
+//! proved (`proofs/`).
 
 use super::*;
+use crate::backend::Reach;
+use crate::workflow_core::{Again, Next, Outcome, Run, Step};
+
+/// Before a read is sent again. Doubles each time.
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Surface {
     /// Run a composite: each step resolves its inputs from the workflow inputs +
@@ -26,11 +33,36 @@ impl Surface {
             return Ok(text_result(format!("PREFLIGHT_ERROR: {e}"), true));
         }
         let mut outs: HashMap<String, Value> = HashMap::new();
-        for (i, step) in wf.steps.iter().enumerate() {
+        // As the tools are listed now, for the whole run.
+        let writes: Vec<bool> = wf.steps.iter().map(|s| self.step_writes(&s.tool)).collect();
+        let mut run = Run::new(
+            wf.steps.iter().zip(&writes).map(|(s, &writes)| Step { writes, retries: s.retries }).collect(),
+        );
+        let mut failure = (String::new(), Reach::NotSent);
+        let mut pause = RETRY_PAUSE;
+        loop {
+            let i = match run.next() {
+                Next::Call(i) => i,
+                Next::Finished => break,
+                Next::Stopped(i) => {
+                    let (error, reach) = failure;
+                    let report = workflow_failure(wf, i, &error, reach, &outs, &writes, run.run_again());
+                    self.log_event(
+                        caller,
+                        "workflow",
+                        json!({
+                            "workflow": wf.id, "steps": wf.steps.len(), "failed_step": wf.steps[i].id,
+                            "failed_step_outcome": reach.outcome(), "completed": i,
+                        }),
+                    );
+                    return Ok(text_result(format!("WORKFLOW_FAILED: {report}"), true));
+                }
+            };
+            let step = &wf.steps[i];
             let args = resolve_input(&step.input, &inputs, &outs);
             // A transport-level Err is folded into the same failure report: by
             // then earlier steps may have written, and the agent must hear which.
-            let (error, reach) = match self.dispatch_reach(caller, &step.tool, args, &[], meta).await {
+            failure = match self.dispatch_reach(caller, &step.tool, args, &[], meta).await {
                 Ok((r, _)) if !r.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
                     let payload = result_payload(&r, self.tool_from_spec(&step.tool));
                     for (name, path) in &step.output {
@@ -38,21 +70,21 @@ impl Surface {
                             outs.insert(format!("{}.{}", step.id, name), v.clone());
                         }
                     }
+                    run.report(Outcome::Done);
+                    pause = RETRY_PAUSE;
                     continue;
                 }
                 Ok((r, reach)) => (result_text(&r).to_string(), reach),
-                Err(e) => (format!("{e:#}"), crate::backend::Reach::NoAnswer),
+                Err(e) => (format!("{e:#}"), Reach::NoAnswer),
             };
-            let report = workflow_failure(wf, i, &error, reach, &outs, |tool| self.step_effect(tool));
-            self.log_event(
-                caller,
-                "workflow",
-                json!({
-                    "workflow": wf.id, "steps": wf.steps.len(), "failed_step": step.id,
-                    "failed_step_outcome": reach.outcome(), "completed": i,
-                }),
-            );
-            return Ok(text_result(format!("WORKFLOW_FAILED: {report}"), true));
+            run.report(match failure.1 {
+                Reach::NoAnswer => Outcome::Lost,
+                Reach::NotSent | Reach::Answered => Outcome::Failed,
+            });
+            if matches!(run.next(), Next::Call(_)) {
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
         }
         let mut final_out = Value::Object(
             wf.outputs.iter().map(|(name, expr)| (name.clone(), resolve_input(expr, &inputs, &outs))).collect(),
@@ -64,15 +96,12 @@ impl Surface {
         Ok(text_result(final_out.to_string(), false))
     }
 
-    /// `read` only on the upstream's own read-only signal; anything else is
+    /// Reads only on the upstream's own read-only signal; anything else is
     /// assumed to write. Stricter than the read cache, which also treats an
     /// overlay `cacheable: true` as a read: a re-run verdict must not lean on
     /// an operator's caching opt-in.
-    fn step_effect(&self, tool_id: &str) -> &'static str {
-        match self.def_for(tool_id).and_then(|t| t.read_only) {
-            Some(true) => "read",
-            _ => "write",
-        }
+    fn step_writes(&self, tool_id: &str) -> bool {
+        self.def_for(tool_id).and_then(|t| t.read_only) != Some(true)
     }
 }
 
@@ -101,8 +130,8 @@ const WORKFLOW_ERROR_BUDGET: usize = 2_000;
 /// how it failed (`not_run` refused locally, `failed` the upstream answered
 /// with an error, `unknown` sent with no answer so it may have taken effect),
 /// which steps already ran (with their effect and extracted outputs, from
-/// `outs`), which never ran, and what to do next. `effect` says whether a
-/// tool reads or writes.
+/// `outs`), which never ran, and what to do next. `writes` says which steps may
+/// write, and `again` whether to run it again.
 ///
 /// A composite is not a transaction. Before this, the agent got only
 /// `failed at step "price"` and the natural move — re-run the composite —
@@ -113,19 +142,21 @@ pub(super) fn workflow_failure(
     wf: &crate::config::Workflow,
     failed: usize,
     error: &str,
-    reach: crate::backend::Reach,
+    reach: Reach,
     outs: &HashMap<String, Value>,
-    effect: impl Fn(&str) -> &'static str,
+    writes: &[bool],
+    again: Again,
 ) -> Value {
     let step = &wf.steps[failed];
     let mut wrote: Vec<&str> = Vec::new();
     let completed: Vec<Value> = wf.steps[..failed]
         .iter()
-        .map(|s| {
-            let e = effect(&s.tool);
-            if e == "write" {
+        .zip(writes)
+        .map(|(s, &writes)| {
+            if writes {
                 wrote.push(&s.id);
             }
+            let e = if writes { "write" } else { "read" };
             let outputs: serde_json::Map<String, Value> = s
                 .output
                 .keys()
@@ -134,19 +165,17 @@ pub(super) fn workflow_failure(
             json!({"step": s.id, "tool": s.tool, "effect": e, "outputs": outputs})
         })
         .collect();
-    let in_doubt = reach == crate::backend::Reach::NoAnswer && effect(&step.tool) == "write";
-    let mut fix = if !wrote.is_empty() {
-        format!(
+    let in_doubt = reach == Reach::NoAnswer && writes[failed];
+    let mut fix = match again {
+        Again::Repeats => format!(
             "Step(s) {wrote:?} already took effect upstream and are NOT rolled back. Do not re-run this \
              workflow — that repeats them. Fix the cause, then finish the failed and remaining steps \
              individually with call_tool, using the outputs above."
-        )
-    } else if in_doubt {
-        "No earlier step wrote anything, but do not re-run this workflow until the failed step's state is known."
-            .to_string()
-    } else {
-        "No earlier step wrote anything, so re-running this workflow after fixing the cause repeats no effect."
-            .to_string()
+        ),
+        Again::Unclear => "No earlier step wrote anything, but do not re-run this workflow until the failed step's state is known."
+            .to_string(),
+        Again::Safe => "No earlier step wrote anything, so re-running this workflow after fixing the cause repeats no effect."
+            .to_string(),
     };
     if in_doubt {
         fix.push_str(&format!(
