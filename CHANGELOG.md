@@ -77,6 +77,7 @@ All notable changes to min-mcp. Format loosely follows
   sends a call needs a permit that nothing else can make, so a new code path can't forget the
   scopes or the authorizer. No behavior changes.
 - **Rate limits and circuit breakers are proved**, and count in whole numbers.
+- **The read cache is proved** never to give an answer from before the last write to that upstream.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the

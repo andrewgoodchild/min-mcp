@@ -36,8 +36,7 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         log: None,
         log_chain: None,
         args_key: None,
-        read_cache: Mutex::new(std::collections::HashMap::new()),
-        cache_epoch: Mutex::new(std::collections::HashMap::new()),
+        read_cache: Mutex::new(crate::cache_core::Cache::new(2)),
         resource_origin: Mutex::new(std::collections::HashMap::new()),
         breakers: Mutex::new(std::collections::HashMap::new()),
         writes: Mutex::new(crate::write_core::Writes::new()),
@@ -970,13 +969,14 @@ fn write_through_busts_only_the_written_upstreams_cache() {
     for (i, t) in tools.iter().enumerate() { by_id.insert(t.id().to_string(), i); }
     let cfg: Config = serde_yaml::from_str("mode: three_tool\nupstreams: []\nread_cache_ttl_s: 60\n").unwrap();
     let s = test_surface(cfg, tools);
-    let now = std::time::Instant::now();
-    lock(&s.read_cache).insert(("a.GetA".into(), "{}".into()), (now, json!({"x": 1})));
-    lock(&s.read_cache).insert(("b.GetB".into(), "{}".into()), (now, json!({"y": 2})));
+    let (a, b) = (super::sending::call_key("a.GetA", &json!({})), super::sending::call_key("b.GetB", &json!({})));
+    s.cache_read(a, 0, s.read_began(0), &json!({"x": 1}));
+    s.cache_read(b, 1, s.read_began(1), &json!({"y": 2}));
+    assert_eq!(s.cached(&a), Some(json!({"x": 1})));
     // a write to upstream 0 busts a.* cached reads and leaves b.* alone
     s.bust_upstream_cache(0);
-    assert!(!lock(&s.read_cache).contains_key(&("a.GetA".to_string(), "{}".to_string())));
-    assert!(lock(&s.read_cache).contains_key(&("b.GetB".to_string(), "{}".to_string())));
+    assert_eq!(s.cached(&a), None);
+    assert_eq!(s.cached(&b), Some(json!({"y": 2})));
 }
 
 #[test]
@@ -2190,34 +2190,34 @@ async fn a_withdrawn_read_only_hint_is_a_change_and_drops_cached_reads() {
     .await;
     let s = surface_over(&srv, "read_cache_ttl_s: 60\n").await;
     s.call(&anon(), "call_tool", json!({"tool_id": "up.t", "arguments": {}})).await.unwrap();
-    assert_eq!(lock(&s.read_cache).len(), 1);
+    let key = super::sending::call_key("up.t", &json!({}));
+    assert!(s.cached(&key).is_some());
     assert!(s.refresh_if_due().await, "same name, description and schema, but a different tool");
     assert_eq!(s.cat().def("up.t").unwrap().read_only, Some(false));
-    assert!(lock(&s.read_cache).is_empty());
+    assert_eq!(s.cached(&key), None);
 }
 
 #[test]
 fn a_read_that_raced_a_write_is_not_cached() {
     let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![tool_on(0, "a.r"), tool_on(1, "b.r")]);
-    let key = |id: &str| (id.to_string(), "k".to_string());
-    let (a, b) = (s.cache_epoch(0), s.cache_epoch(1)); // two reads go out
+    let key = |id: &str| super::sending::call_key(id, &json!({}));
+    let (a, b) = (s.read_began(0), s.read_began(1)); // two reads go out
     drop(super::cache::BustOnDrop(&s, 0)); // a write to `a` finishes first
     s.cache_read(key("a.r"), 0, a, &json!("old"));
     s.cache_read(key("b.r"), 1, b, &json!("fine"));
-    let cache = lock(&s.read_cache);
-    assert!(!cache.contains_key(&key("a.r")) && cache.contains_key(&key("b.r")));
+    assert!(s.cached(&key("a.r")).is_none() && s.cached(&key("b.r")).is_some());
 }
 
 #[test]
 fn a_full_cache_loses_its_oldest_entry_only() {
     let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
     let max = super::cache::READ_CACHE_MAX_ENTRIES;
+    let key = |i: usize| super::sending::call_key("a.r", &json!(i));
     for i in 0..=max {
-        s.cache_read(("a.r".into(), i.to_string()), 0, 0, &json!(i));
+        s.cache_read(key(i), 0, 0, &json!(i));
     }
-    let cache = lock(&s.read_cache);
-    assert_eq!(cache.len(), max);
-    assert!(!cache.contains_key(&("a.r".into(), "0".into())) && cache.contains_key(&("a.r".into(), "1".into())));
+    let kept = (0..=max).filter(|&i| s.cached(&key(i)).is_some()).count();
+    assert!(kept == max && s.cached(&key(0)).is_none());
 }
 
 #[test]
