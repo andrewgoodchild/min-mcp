@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::config::UpstreamConfig;
 use crate::exec::Executor;
 use crate::http_upstream::HttpUpstream;
+use crate::gate_core::Permit;
 use crate::secrets::Secrets;
 use crate::spec::Spec;
 use crate::upstream::{McpRpc, ToolDef, Upstream};
@@ -77,14 +78,17 @@ impl Backend {
     /// Also whether the call reached the upstream. An MCP upstream that returns
     /// a result answered; its transport failures are the `Err`. A spec upstream
     /// folds its own into the envelope, so it says.
+    ///
+    /// Takes a permit, which only the proved gate can give, and uses it up.
     pub async fn call_tool(
         &self,
-        name: &str,
+        permit: Permit<&Arc<ToolDef>>,
         args: Value,
         extra_headers: &[(String, SecretString)],
         meta: Option<&Map<String, Value>>,
         deadline: Option<std::time::Duration>,
     ) -> Result<(Value, Reach)> {
+        let name = permit.tool().name.as_str();
         let mut r = match self {
             // Spec results compact in exec.rs, where the envelope is built.
             Backend::Spec(s) => return s.call_tool(name, args, extra_headers, deadline).await,

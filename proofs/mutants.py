@@ -28,6 +28,15 @@ MUTANTS = {
         "a log that is owed lines counts as saved": ("self.pending.is_empty()", "!self.pending.is_empty()"),
         "restart reads the wrong tag": ("line.len() - TAG - 2", "line.len() - TAG - 3"),
     }),
+    "gate": ("gate_core.rs", {
+        "a tool not granted gets through": ("if granted || settings.scopes_report_only {", "if granted || settings.no_authorizer || settings.scopes_report_only {"),
+        "report-only refuses": ("if granted || settings.scopes_report_only {", "if granted {"),
+        "a denied call gets through": ("Verdict::Deny => settings.authorizer_report_only,", "Verdict::Deny => settings.authorizer_report_only || settings.fail_open,"),
+        "no answer counts as a yes": ("Verdict::NoAnswer => settings.fail_open || settings.authorizer_report_only,", "Verdict::NoAnswer => true,"),
+        "the authorizer can be skipped": ("Verdict::NotAsked => settings.no_authorizer,", "Verdict::NotAsked => true,"),
+        "a write goes out without being held": ("if settings.hold_writes && !read_only && !held {", "if settings.hold_writes && read_only && !held {"),
+        "an unlogged call goes out": ("if settings.log_before_send && !logged {", "if settings.log_before_send && !logged && !held {"),
+    }),
     "writes": ("write_core.rs", {
         "a held write is sent anyway": ("return Answer::Held(until);", "return Answer::Send(until);"),
         "a sent write isn't held": ("self.held.push(Sent { key, number, until: now + hold });", ""),

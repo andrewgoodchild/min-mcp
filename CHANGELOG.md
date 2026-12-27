@@ -73,6 +73,9 @@ All notable changes to min-mcp. Format loosely follows
   the caller holds, for any rules and scopes. No behavior changes.
 - **So is what `lost_write_hold_s` promises**: the same write is never sent twice unless the
   outcome of the first became known or its hold ended.
+- **Every tool call now goes through one proved gate** (`src/gate_core.rs`). The function that
+  sends a call needs a permit that nothing else can make, so a new code path can't forget the
+  scopes or the authorizer. No behavior changes.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the

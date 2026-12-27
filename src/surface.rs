@@ -386,21 +386,32 @@ impl Surface {
         self.config.scopes.report_only || self.config.allowed(tool_id, &caller.scopes)
     }
 
-    /// The gate for a CALL — every call path goes through this, so
-    /// report-only cannot be bypassed by a new one. Logs `would_deny` for a
+    /// What the config asks of a call before it may go out.
+    fn gate(&self) -> crate::gate_core::Settings {
+        let az = self.authorizer.as_ref();
+        crate::gate_core::Settings {
+            scopes_report_only: self.config.scopes.report_only,
+            no_authorizer: az.is_none(),
+            authorizer_report_only: az.is_some_and(|a| a.report_only()),
+            fail_open: az.is_some_and(|a| a.fail_open()),
+            hold_writes: self.config.lost_write_hold_s > 0,
+            log_before_send: self.config.log_before_send,
+        }
+    }
+
+    /// The gate for a CALL of `tool`, whose id is `id` — every call path goes
+    /// through this, so report-only cannot be bypassed by a new one. Logs `would_deny` for a
     /// call the rules would refuse under `scopes.report_only`. Listing and
     /// search use [`Self::allowed`] and are not logged: what a caller would
     /// lose is the call, and a search per keystroke would bury it.
-    fn may_call(&self, caller: &Caller, id: &str) -> bool {
-        if !self.config.scopes.report_only {
-            return self.config.allowed(id, &caller.scopes);
-        }
-        if !self.config.allowed(id, &caller.scopes) {
+    fn may_call<T>(&self, caller: &Caller, id: &str, tool: T) -> Option<crate::gate_core::Visible<T>> {
+        let granted = self.config.allowed(id, &caller.scopes);
+        let visible = crate::gate_core::see(&self.gate(), tool, granted);
+        if visible.is_some() && !granted {
             self.log_event(caller, "would_deny", json!({"tool_id": id, "scopes": caller.scopes}));
         }
-        true
+        visible
     }
-
 
     /// Has an overlay changed what this tool returns? Its upstream `outputSchema`
     /// then describes a shape the result no longer has, and clients validate
@@ -835,8 +846,9 @@ impl Surface {
         fields: &[String],
         meta: Option<&Map<String, Value>>,
     ) -> Result<Value> {
-        if let Some(&i) = self.workflow_by_id.get(id).filter(|_| self.may_call(caller, id)) {
-            let wf = &self.config.workflows[i];
+        let wf = self.workflow_by_id.get(id).map(|&i| &self.config.workflows[i]);
+        if let Some(wf) = wf.and_then(|wf| self.may_call(caller, id, wf)) {
+            let wf = *wf.tool();
             return self.execute_workflow(caller, wf, args, fields, meta).await;
         }
         self.dispatch(caller, id, args, fields, meta).await

@@ -9,6 +9,7 @@ translate them to [Lean](https://lean-lang.org), and Lean checks the theorems.
 |---|---|---|
 | [`audit_core.rs`](../src/audit_core.rs) | what goes in a signed audit log, and which logs `audit-verify` accepts | [`audit/`](audit/proofs/lean/Audit/Verification/Theorems.lean) |
 | [`scope_core.rs`](../src/scope_core.rs) | which tools a caller's scopes grant | [`scopes/`](scopes/proofs/lean/Scopes/Verification/Theorems.lean) |
+| [`gate_core.rs`](../src/gate_core.rs) | whether a tool call may go to an upstream at all | [`gate/`](gate/proofs/lean/Gate/Verification/Theorems.lean) |
 | [`write_core.rs`](../src/write_core.rs) | which writes may not be sent again yet (`lost_write_hold_s`) | [`writes/`](writes/proofs/lean/Writes/Verification/Theorems.lean) |
 
 ## The audit log
@@ -57,6 +58,29 @@ Not proved: that the caller's scopes are the right ones (that is authentication)
 to a tool asks this question, and that the adapter in `config.rs` reads the lists it is given,
 which is one line of indexing for each method. Under `scopes.report_only` the answer is logged
 and not enforced.
+
+## The gate
+
+The function that sends a tool call takes a `Permit`, and uses it up. Only `gate_core.rs` can make
+one: the field is private, which the Rust compiler checks. It takes three steps, one after the
+other: the scopes, the authorizer, and right before each send, the hold and the log.
+
+| Theorem | In words |
+|---|---|
+| `permit_iff` | A call gets a permit exactly when the settings allow it, for every setting and every outcome of the checks. |
+| `no_call_without_a_yes` | With everything on and nothing on report-only or fail-open: a call that gets a permit was granted by the scope rules, allowed by the authorizer, and logged, and a write is being held. |
+| `report_only_never_refuses` | With both on report-only, neither the scopes nor the authorizer stop a call. |
+| `the_same_tool` | The permit is for the tool that was checked. |
+
+Together with the other proofs: with everything on, **no tool call leaves min-mcp unless the scope
+rules grant it, the authorizer allowed it and the log has it, and a write that may have happened
+isn't sent again while it is held.**
+
+Not proved: that the gate is told the truth about each check, such as what the authorizer
+answered. That is a few lines in `surface/dispatch.rs` and `surface/sending.rs`, and tested. The
+arguments aren't part of the permit: the authorizer is asked about what the agent sent, before
+defaults and injected values are filled in. Reading a resource or a prompt isn't a tool call,
+and only goes by the scopes.
 
 ## Lost writes
 
