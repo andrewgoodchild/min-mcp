@@ -108,17 +108,10 @@ pub struct Surface {
     log_chain: Option<Mutex<crate::audit_chain::Chain>>,
     /// Keys each `call` line's `args_mac`; set exactly when `log_chain` is.
     args_key: Option<crate::audit_chain::ArgsKey>,
-    /// (tool_id, canonical args JSON) -> (inserted-at, raw pre-shaping result),
-    /// for read-only tools when `read_cache_ttl_s` > 0. Response shaping and
-    /// projection re-run per call on a clone, so a cache hit honors THIS call's
-    /// `fields`. Bounded by `READ_CACHE_MAX_ENTRIES`.
-    /// The arguments are kept as a digest: an injected secret is among them.
-    read_cache: Mutex<HashMap<(String, String), (std::time::Instant, Value)>>,
-    /// upstream index -> how many times its cached reads have been dropped. A
-    /// read notes the count before it goes out and is cached only if it still
-    /// holds, so one that raced a write can't put the old answer back.
-    /// Lock order: `read_cache` first.
-    cache_epoch: Mutex<HashMap<usize, u64>>,
+    /// Raw, pre-shaping answers to read-only calls, when `read_cache_ttl_s` > 0.
+    /// Response shaping and projection re-run per call on a clone, so a cache
+    /// hit honors THIS call's `fields`. Bounded by `READ_CACHE_MAX_ENTRIES`.
+    read_cache: Mutex<crate::cache_core::Cache<Value>>,
     /// resource URI -> the upstreams that list it, in listing order. Learned
     /// from `resources/list` merges (refreshed on a read miss).
     resource_origin: Mutex<HashMap<String, Vec<usize>>>,
@@ -256,8 +249,7 @@ impl Surface {
             log,
             log_chain,
             args_key,
-            read_cache: Mutex::new(HashMap::new()),
-            cache_epoch: Mutex::new(HashMap::new()),
+            read_cache: Mutex::new(crate::cache_core::Cache::new(n_upstreams)),
             resource_origin: Mutex::new(HashMap::new()),
             breakers: Mutex::new(HashMap::new()),
             writes: Mutex::new(crate::write_core::Writes::new()),

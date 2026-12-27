@@ -13,6 +13,7 @@ translate them to [Lean](https://lean-lang.org), and Lean checks the theorems.
 | [`write_core.rs`](../src/write_core.rs) | which writes may not be sent again yet (`lost_write_hold_s`) | [`writes/`](writes/proofs/lean/Writes/Verification/Theorems.lean) |
 | [`limit_core.rs`](../src/limit_core.rs) | whether a rate limit has a call left | [`limits/`](limits/proofs/lean/Limits/Verification/Theorems.lean) |
 | [`breaker_core.rs`](../src/breaker_core.rs) | whether a tool's circuit breaker lets a call out | [`breaker/`](breaker/proofs/lean/Breaker/Verification/Theorems.lean) |
+| [`cache_core.rs`](../src/cache_core.rs) | which answers the read cache may give again | [`reads/`](reads/proofs/lean/Reads/Verification/Theorems.lean) |
 
 ## The audit log
 
@@ -136,6 +137,22 @@ full. They are in memory: a restart fills them, and copies of min-mcp don't shar
 | `returns` | It always answers: no panic, no overflow. |
 
 Not proved: that the result of each call is passed on, which is in `surface/dispatch.rs`.
+
+## The read cache
+
+For any reads and writes, overlapping in any way:
+
+| Theorem | In words |
+|---|---|
+| `served_is_current` | What the cache gives is the answer to that same read, less than `read_cache_ttl_s` old, by a call that went out after the last write to its upstream had ended. |
+| `what_is_kept_is_served` | An answer it could keep is given back until its time is up. |
+| `never_over_room` | It never holds more than 512. |
+| `get_returns`, `put_returns`, `wrote_returns` | They always answer: no panic, no endless loop. |
+
+"Same read" is up to SHA-256 of the tool and its arguments. Only writes through this min-mcp
+count: for a change made any other way, or a tool that says it only reads and doesn't, the time
+limit is all there is. Not proved: that every write is reported, which is in
+`surface/dispatch.rs`.
 
 ## What you trust
 

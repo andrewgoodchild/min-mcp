@@ -9,6 +9,7 @@ mod audit_core;
 mod authz;
 mod backend;
 mod breaker_core;
+mod cache_core;
 mod caller;
 mod config;
 mod crypto;
