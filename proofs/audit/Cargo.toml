@@ -1,0 +1,11 @@
+# The audit core on its own, for the prover. Not published, and not built by min-mcp.
+[package]
+name = "audit"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/audit_core.rs"
+
+[workspace]

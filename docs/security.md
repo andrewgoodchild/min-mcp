@@ -69,10 +69,11 @@ Worth reading before you rely on one.
   and annotations a model is shown. They do
   not inspect arguments or responses, and `poisoning_policy` is `warn` by
   default, so a flagged tool is still served unless you set `strict`.
-- **Tamper-evident audit** proves the record was not altered. It does not keep a
-  copy: an attacker with the key can forge, and one who truncates the tail
-  leaves a prefix that still verifies. Ship lines to a SIEM if you need an
-  external record of how far the log had got.
+- **Tamper-evident audit** proves the record was not altered; the code that
+  decides so is [formally proved](../proofs/README.md). It does not keep a copy:
+  an attacker with the key can forge, and one who truncates the tail leaves a
+  prefix that still verifies. Ship lines to a SIEM if you need an external
+  record of how far the log had got.
 - **TLS** protects the wire. Without `http.tls` the port is plaintext and
   belongs behind a gateway that terminates TLS for it.
 

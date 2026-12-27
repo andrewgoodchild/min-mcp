@@ -5,6 +5,7 @@
 
 mod auth;
 mod audit_chain;
+mod audit_core;
 mod authz;
 mod backend;
 mod caller;
