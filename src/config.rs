@@ -1178,6 +1178,11 @@ pub struct Config {
     /// is only told to check before it retries. Kept in memory.
     #[serde(default)]
     pub lost_write_hold_s: u64,
+    /// Ask the person at the client whether to send a held write once more,
+    /// where the client can (MCP elicitation). Off, or where it can't, a held
+    /// write is refused until its hold ends.
+    #[serde(default)]
+    pub lost_write_confirm: bool,
     /// Fleet-wide token-bucket limits on tool calls. See [`RateLimits`].
     #[serde(default)]
     pub rate_limits: RateLimits,
@@ -1339,6 +1344,9 @@ impl Config {
                 "lost_write_hold_s must be 0 (off) or at least {LOST_WRITE_HOLD_MIN_S}: a shorter hold \
                  can end while the call it is about is still running"
             );
+        }
+        if self.lost_write_confirm && self.lost_write_hold_s == 0 {
+            anyhow::bail!("lost_write_confirm is set but lost_write_hold_s is not: no write is held, so there is nothing to ask");
         }
         if self.http.limits.max_body_bytes == 0 {
             anyhow::bail!(

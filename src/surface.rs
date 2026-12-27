@@ -45,6 +45,8 @@ mod audit;
 mod breaker;
 mod cache;
 mod catalog;
+mod confirm;
+pub use confirm::{Ask, Question, Reply, Said, ANSWER_WITHIN};
 mod dispatch;
 mod generators;
 mod ids;
@@ -118,7 +120,9 @@ pub struct Surface {
     /// tool_id -> circuit-breaker state, for tools whose overlay sets `breaker:`.
     breakers: Mutex<HashMap<String, breaker::BreakerState>>,
     /// Writes that may not be sent again yet (`lost_write_hold_s`).
-    writes: Mutex<crate::write_core::Writes>,
+    writes: Mutex<sending::Held>,
+    /// Signs what goes out with a question about one of them.
+    state_key: confirm::StateKey,
     /// What the times in `writes` count from.
     started: Instant,
     /// Token buckets for `rate_limits` and overlay `rate_limit`.
@@ -252,7 +256,8 @@ impl Surface {
             read_cache: Mutex::new(crate::cache_core::Cache::new(n_upstreams)),
             resource_origin: Mutex::new(HashMap::new()),
             breakers: Mutex::new(HashMap::new()),
-            writes: Mutex::new(crate::write_core::Writes::new()),
+            writes: Mutex::new(sending::Held::new()),
+            state_key: confirm::StateKey::new()?,
             started: Instant::now(),
             limits: ratelimit::Buckets::default(),
             authorizer,
@@ -524,6 +529,11 @@ impl Surface {
             .unwrap_or_else(|| t.input_schema.clone())
     }
 
+    /// Is the person at the client asked about held writes?
+    pub fn confirms_lost_writes(&self) -> bool {
+        self.config.lost_write_confirm
+    }
+
     /// Does `tools/list` declare upstream tools by name?
     pub fn is_passthrough(&self) -> bool {
         self.config.mode == Mode::Passthrough
@@ -585,7 +595,7 @@ impl Surface {
 
     /// Invoke a tool or composite by id with optional projection (`minmcp call`).
     pub async fn cli_call(&self, caller: &Caller, tool_id: &str, arguments: Value, fields: &[String]) -> Result<Value> {
-        let mut r = self.route_call(caller, tool_id, arguments, fields, None).await?;
+        let mut r = self.route_call(caller, tool_id, arguments, fields, None, None).await?;
         truncate_result_text(&mut r, AGENT_RESULT_BUDGET);
         Ok(r)
     }
@@ -595,7 +605,7 @@ impl Surface {
     /// `call_with_meta` even when the client sent no `_meta`.
     #[cfg(test)]
     pub async fn call(&self, caller: &Caller, name: &str, args: Value) -> Result<Value> {
-        self.call_with_meta(caller, name, args, None).await
+        self.call_with_meta(caller, name, args, None, None).await
     }
 
     /// Run an agent-facing tool: a meta-tool, or in passthrough an upstream
@@ -609,12 +619,17 @@ impl Surface {
     /// call made on the client's behalf: every page auto-pagination fetches,
     /// every step a composite runs. The meta-tools themselves (`search_tools`,
     /// `get_tool_details`) answer locally and have nothing to forward it to.
+    ///
+    /// `ask`, if the client can be asked about a held write. If it then has a
+    /// question, the call wasn't sent, and the result is what to say if nobody
+    /// is asked after all.
     pub async fn call_with_meta(
         &self,
         caller: &Caller,
         name: &str,
         args: Value,
         meta: Option<&Map<String, Value>>,
+        ask: Option<&Ask>,
     ) -> Result<Value> {
         let meta_tools = self.config.mode != Mode::Passthrough;
         match name {
@@ -674,7 +689,7 @@ impl Surface {
                 // Agent boundary: bound the result AFTER overlays/projection ran
                 // on the full body (workflow steps and verify call route_call/
                 // dispatch directly and read untruncated results).
-                let mut r = self.route_call(caller, &id, inner, &fields, meta).await?;
+                let mut r = self.route_call(caller, &id, inner, &fields, meta, ask).await?;
                 truncate_result_text(&mut r, AGENT_RESULT_BUDGET);
                 Ok(r)
             }
@@ -702,7 +717,7 @@ impl Surface {
                         true,
                     ));
                 };
-                let mut r = self.dispatch(caller, &id, args, &[], meta).await?;
+                let mut r = self.dispatch(caller, &id, args, &[], meta, ask).await?;
                 // A tool that declares an `outputSchema` MUST return conforming
                 // `structuredContent`, and strict clients error without it, so
                 // the budget bounds only its text. Without a schema the
@@ -853,13 +868,15 @@ impl Surface {
         args: Value,
         fields: &[String],
         meta: Option<&Map<String, Value>>,
+        ask: Option<&Ask>,
     ) -> Result<Value> {
         let wf = self.workflow_by_id.get(id).map(|&i| &self.config.workflows[i]);
         if let Some(wf) = wf.and_then(|wf| self.may_call(caller, id, wf)) {
             let wf = *wf.tool();
+            // Never asked in a composite: the answer would run it from the start.
             return self.execute_workflow(caller, wf, args, fields, meta).await;
         }
-        self.dispatch(caller, id, args, fields, meta).await
+        self.dispatch(caller, id, args, fields, meta, ask).await
     }
 
     /// One-line description of any callable id — upstream tool or workflow.

@@ -39,7 +39,8 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         read_cache: Mutex::new(crate::cache_core::Cache::new(2)),
         resource_origin: Mutex::new(std::collections::HashMap::new()),
         breakers: Mutex::new(std::collections::HashMap::new()),
-        writes: Mutex::new(crate::write_core::Writes::new()),
+        writes: Mutex::new(sending::Held::new()),
+        state_key: confirm::StateKey::new().unwrap(),
         started: Instant::now(),
         limits: super::ratelimit::Buckets::default(),
         authorizer: None,
@@ -1717,7 +1718,7 @@ async fn a_clients_request_meta_crosses_to_the_upstream_call_minus_what_names_it
     });
     let fwd = crate::modern::forward_meta(client.as_object().unwrap());
     let r = s
-        .call_with_meta(&anon(), "call_tool", json!({"tool_id": "up.whoami", "arguments": {}}), fwd.as_ref())
+        .call_with_meta(&anon(), "call_tool", json!({"tool_id": "up.whoami", "arguments": {}}), fwd.as_ref(), None)
         .await
         .unwrap();
     assert_eq!(r["isError"], json!(false), "{r}");
@@ -1760,7 +1761,7 @@ workflows:
     let client = json!({"ai.example/tenant": "acme"});
     let fwd = crate::modern::forward_meta(client.as_object().unwrap());
     let r = s
-        .call_with_meta(&anon(), "call_tool", json!({"tool_id": "up.both", "arguments": {}}), fwd.as_ref())
+        .call_with_meta(&anon(), "call_tool", json!({"tool_id": "up.both", "arguments": {}}), fwd.as_ref(), None)
         .await
         .unwrap();
     assert_eq!(r["isError"], json!(false), "{r}");
@@ -1826,6 +1827,7 @@ async fn an_allowed_call_reaches_the_upstream_and_the_authorizer_saw_what_was_as
             "call_tool",
             json!({"tool_id": "up.list_items", "arguments": {"cursor": "c2"}}),
             fwd.as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -2423,7 +2425,7 @@ async fn pay_surface(
 }
 
 async fn pay(s: &Surface, amount: u64) -> String {
-    let r = s.dispatch(&anon(), "api.pay", json!({"body": {"amount": amount}}), &[], None).await.unwrap();
+    let r = s.dispatch(&anon(), "api.pay", json!({"body": {"amount": amount}}), &[], None, None).await.unwrap();
     result_text(&r).to_string()
 }
 
@@ -2439,8 +2441,8 @@ async fn a_write_whose_answer_was_lost_is_not_sent_again() {
     assert!(again.starts_with("WRITE_IN_DOUBT"), "{again}");
     assert_eq!(srv.hits(), 1, "the repeat never left");
     assert!(!pay(&s, 6).await.contains("DOUBT"), "another write is not held up");
-    s.dispatch(&anon(), "api.look", json!({}), &[], None).await.unwrap();
-    s.dispatch(&anon(), "api.look", json!({}), &[], None).await.unwrap();
+    s.dispatch(&anon(), "api.look", json!({}), &[], None, None).await.unwrap();
+    s.dispatch(&anon(), "api.look", json!({}), &[], None, None).await.unwrap();
     assert_eq!(srv.hits(), 4, "nor is a read, however often");
 }
 
@@ -2453,6 +2455,117 @@ async fn an_answer_settles_a_write_and_a_5xx_does_not() {
         assert_eq!(pay(&s, 1).await.contains("WRITE_IN_DOUBT"), held, "{status}");
         assert_eq!(srv.hits(), if held { 1 } else { 2 }, "{status}");
     }
+}
+
+/// `api.pay` from a client that can be asked. Returns the text, and the state
+/// of the question if there was one.
+async fn pay_asking(s: &Surface, who: &Caller, amount: u64, reply: Option<(&str, Said)>) -> (String, Option<String>) {
+    let ask = Ask::new(true, reply.map(|(state, said)| Reply { state: state.into(), said }));
+    let args = json!({"tool_id": "api.pay", "arguments": {"body": {"amount": amount}}});
+    let r = s.call_with_meta(who, "call_tool", args, None, Some(&ask)).await.unwrap();
+    (result_text(&r).to_string(), ask.into_question().map(|q| q.state))
+}
+
+#[tokio::test]
+async fn a_yes_sends_a_held_write_once_more_and_no_more() {
+    use crate::testserver::Reply;
+    let log = std::env::temp_dir().join(format!("minmcp_confirm_{}.ndjson", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let top = format!("{HOLD}log_file: {log:?}\nlog_before_send: true\n");
+    let (srv, s) = pay_surface("yes", |n, _| Reply::json("{}").with_status(if n <= 2 { 504 } else { 200 }), &top).await;
+    let ann = Caller::new(vec![], Some("ann".into()));
+    let (_, asked) = pay_asking(&s, &ann, 1, None).await;
+    assert!(asked.is_none(), "nothing to ask before it was ever sent");
+    let (text, asked) = pay_asking(&s, &ann, 1, None).await;
+    let first = asked.expect("a question");
+    assert!(text.starts_with("WRITE_IN_DOUBT") && srv.hits() == 1, "{text}");
+
+    // the repeat is lost too, so there is a new question, and the old yes is used up
+    pay_asking(&s, &ann, 1, Some((&first, Said::Yes))).await;
+    assert_eq!(srv.hits(), 2);
+    let (text, asked) = pay_asking(&s, &ann, 1, Some((&first, Said::Yes))).await;
+    let second = asked.expect("another question");
+    assert!(text.starts_with("WRITE_IN_DOUBT") && second != first && srv.hits() == 2, "{text}");
+
+    // two questions about one write: one repeat, and it goes through
+    let (_, twin) = pay_asking(&s, &ann, 1, None).await;
+    let (text, _) = pay_asking(&s, &ann, 1, Some((&second, Said::Yes))).await;
+    assert!(text.contains("\"status\":200") && srv.hits() == 3, "{text}");
+    let (text, _) = pay_asking(&s, &ann, 1, Some((&twin.unwrap(), Said::Yes))).await;
+    assert!(text.starts_with("CONFIRMATION_OUTDATED") && srv.hits() == 3, "{text}");
+
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let lines: Vec<Value> = logged.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let of = |event: &'static str| lines.iter().filter(move |l| l["event"] == event);
+    assert!(of("write_confirm").all(|l| l["answer"] == "yes" && l["caller"] == "ann") && of("write_confirm").count() == 4, "{logged}");
+    assert_eq!(of("send").map(|l| l["repeat"] == true).collect::<Vec<_>>(), [false, true, true], "{logged}");
+}
+
+#[tokio::test]
+async fn without_a_good_yes_a_held_write_stays_held() {
+    use crate::testserver::Reply;
+    let (srv, s) = pay_surface("noyes", |_, _| Reply::json("{}").with_status(504), HOLD).await;
+    let (ann, bob) = (Caller::new(vec![], Some("ann".into())), Caller::new(vec![], Some("bob".into())));
+    pay_asking(&s, &ann, 1, None).await;
+    pay_asking(&s, &ann, 2, None).await;
+    let state = pay_asking(&s, &ann, 1, None).await.1.unwrap();
+    for (who, amount, state, said, expect) in [
+        (&ann, 1, state.as_str(), Said::Closed, "WRITE_NOT_REPEATED"),
+        (&ann, 1, &state, Said::Nothing, "WRITE_IN_DOUBT"),
+        (&bob, 1, &state, Said::Yes, "CONFIRMATION_INVALID"),
+        (&ann, 2, &state, Said::Yes, "CONFIRMATION_INVALID"),
+        (&ann, 3, &state, Said::Yes, "CONFIRMATION_INVALID"),
+        (&ann, 1, "0.9999999.00", Said::Yes, "CONFIRMATION_INVALID"),
+    ] {
+        let (text, _) = pay_asking(&s, who, amount, Some((state, said))).await;
+        assert!(text.starts_with(expect), "{amount} {said:?}: {text}");
+    }
+    assert_eq!(srv.hits(), 2);
+    // closing the question leaves it open; a no isn't asked about again
+    assert!(pay_asking(&s, &ann, 1, None).await.1.is_some());
+    let (text, _) = pay_asking(&s, &ann, 1, Some((&state, Said::No))).await;
+    assert!(text.starts_with("WRITE_NOT_REPEATED"), "{text}");
+    assert!(pay_asking(&s, &ann, 1, None).await.1.is_none());
+    assert!(pay_asking(&s, &ann, 2, None).await.1.is_some(), "nor does it cover another write");
+    // a client that can't ask gets no question
+    let ask = Ask::new(false, None);
+    let args = json!({"tool_id": "api.pay", "arguments": {"body": {"amount": 2}}});
+    s.call_with_meta(&ann, "call_tool", args, None, Some(&ask)).await.unwrap();
+    assert!(ask.into_question().is_none());
+}
+
+#[tokio::test]
+async fn a_repeat_that_is_turned_down_leaves_the_first_in_doubt() {
+    use crate::testserver::Reply;
+    let (srv, s) = pay_surface("refused", |n, _| Reply::json("{}").with_status(if n == 1 { 504 } else { 409 }), HOLD).await;
+    pay(&s, 1).await;
+    let state = pay_asking(&s, &anon(), 1, None).await.1.unwrap();
+    pay_asking(&s, &anon(), 1, Some((&state, Said::Yes))).await;
+    assert_eq!(srv.hits(), 2);
+    let (text, asked) = pay_asking(&s, &anon(), 1, None).await;
+    assert!(text.starts_with("WRITE_IN_DOUBT") && asked.is_some() && srv.hits() == 2, "{text}");
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_a_write_still_running_or_in_a_composite() {
+    use crate::testserver::Reply;
+    let top = format!("{HOLD}workflows:\n  - id: api.flow\n    steps: [{{id: pay, tool: api.pay, input: {{body: {{amount: 1}}}}}}]\n");
+    let (srv, s) = pay_surface("running", |_, _| Reply::json("{}").with_status(504).after(400), &top).await;
+    let later = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        pay_asking(&s, &anon(), 1, None).await
+    };
+    let (_, (text, asked)) = tokio::join!(pay(&s, 1), later);
+    assert!(text.starts_with("WRITE_IN_DOUBT") && asked.is_none(), "{text}");
+    assert!(pay_asking(&s, &anon(), 1, None).await.1.is_some(), "now it is lost");
+    let ask = Ask::new(true, None);
+    let args = json!({"tool_id": "api.flow", "arguments": {}});
+    s.call_with_meta(&anon(), "call_tool", args, None, Some(&ask)).await.unwrap();
+    assert!(ask.into_question().is_none() && srv.hits() == 1);
+    // a caller that hangs up isn't waited for
+    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(100), pay(&s, 2)).await;
+    assert!(gave_up.is_err() && pay_asking(&s, &anon(), 2, None).await.1.is_some());
 }
 
 #[tokio::test]
@@ -2596,4 +2709,6 @@ fn settings_that_could_not_keep_their_promise_are_refused() {
     assert!(err("log_before_send: true\n").contains("log_file"));
     assert!(err("lost_write_hold_s: 30\n").contains("at least 600"));
     assert_eq!(err("lost_write_hold_s: 600\n"), "");
+    assert!(err("lost_write_confirm: true\n").contains("lost_write_hold_s"));
+    assert_eq!(err("lost_write_hold_s: 600\nlost_write_confirm: true\n"), "");
 }

@@ -7,7 +7,7 @@ OpenAPI specs, written in Rust. It sits between your agents and the tools they c
 
 - **doesn't send a write twice when nobody knows if the first one worked.** A payment times
   out; did it go through? With `lost_write_hold_s`, the agent's retry is refused until the
-  answer is known or the hold runs out.
+  answer is known or the hold runs out. With `lost_write_confirm`, it can ask the user.
 - **lets no tool call past your rules.** Each goes through one gate that checks the caller's
   scopes and your own policy engine. With `log_before_send`, it is in the audit log
   before it leaves.
@@ -149,7 +149,7 @@ development tool. What you turn on when it becomes infrastructure:
 | **Identity** | Per-request caller over HTTP: a validated bearer, or identity headers from a gateway. Scopes are default-deny once any rule exists |
 | **Revocation** | RFC 7662 introspection, so a validly-signed token can still be refused once revoked |
 | **Policy** | An external authorizer (OPA, Cedar, a warrant verifier) asked before every call with the caller, the tool and the arguments, Envoy `ext_authz` in shape. min-mcp is the gate, not the policy engine |
-| **Lost writes** | A write whose outcome is unknown isn't sent again while it is held (`lost_write_hold_s`) |
+| **Lost writes** | A write whose outcome is unknown isn't sent again while it is held (`lost_write_hold_s`), unless the user says so (`lost_write_confirm`) |
 | **Wire** | TLS on the listener, and mutual TLS — which is what makes trusting a gateway's identity headers sound rather than assumed |
 | **Bounds** | Request body, in-flight requests, concurrent upstream calls, connection deadlines, per-caller rate limits |
 | **Tool integrity** | Tool definitions checked for poisoning at startup; `strict` refuses to serve a flagged tool |

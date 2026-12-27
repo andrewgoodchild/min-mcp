@@ -26,26 +26,27 @@ set_option maxRecDepth 2048
 namespace writes
 
 /-- [writes::Sent]
-    Source: '../../src/write_core.rs', lines 10:0-14:1 -/
+    Source: '../../src/write_core.rs', lines 14:0-18:1 -/
 structure Sent where
   key : Array Std.U8 32#usize
   number : Std.U64
   «until» : Std.U64
 
 /-- [writes::Writes]
-    Source: '../../src/write_core.rs', lines 16:0-19:1
+    Source: '../../src/write_core.rs', lines 20:0-23:1
     Visibility: public -/
 structure Writes where
   held : alloc.vec.Vec Sent
   next : Std.U64
 
 /-- [writes::Answer]
-    Source: '../../src/write_core.rs', lines 21:0-28:1
+    Source: '../../src/write_core.rs', lines 25:0-36:1
     Visibility: public -/
 @[discriminant isize]
 inductive Answer where
 | Send : Std.U64 → Answer
-| Held : Std.U64 → Answer
+| Held : Std.U64 → Std.U64 → Answer
+| Gone : Answer
 | Full : Answer
 
 end writes

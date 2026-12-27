@@ -105,7 +105,7 @@ const SECRET_ARTIFACTS: &[&str] = &[
 /// U+FEFF BOM, U+00AD soft hyphen, U+180E Mongolian vowel separator, the
 /// U+202A..U+202E and U+2066..U+2069 bidirectional overrides/isolates, and the
 /// U+E0000 block of tag characters (the "ASCII smuggling" range).
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(c,
         '\u{200b}'..='\u{200f}'
             | '\u{2060}'

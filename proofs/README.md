@@ -88,12 +88,16 @@ and only goes by the scopes.
 
 ## Lost writes
 
-For any writes, overlapping in any way, answered or not, and however much time goes by:
+For any writes, overlapping in any way, answered or not, repeated on somebody's word or not, and
+however much time goes by:
 
 | Theorem | In words |
 |---|---|
-| `never_sent_again` | If the same write was sent twice, then in between, the outcome of the first became known or its whole hold went by. |
-| `numbers_are_unique` | No two sent writes share a number, so an outcome can't release the wrong one. |
+| `never_sent_again` | If the same write was sent twice, then in between, the outcome of the first became known, somebody had that very one repeated, or its whole hold went by. |
+| `repeated_once` | One yes, one repeat: no write is repeated twice on somebody's word, whether by the same yes or another. |
+| `repeats_what_was_meant` | A repeat is of the same write, still in doubt, and within its hold. |
+| `a_yes_is_heeded` | A yes to a write that is still in doubt gets it sent, unless there is no room to keep track of it. |
+| `numbers_are_unique` | No two sent writes share a number, so an outcome or a yes can't be taken for one about another. |
 | `held_for_a_reason` | A write is only refused as already sent if the same one was, its outcome isn't known, and its hold isn't over. |
 | `settled_is_released` | Once a write's outcome is known, it no longer holds anything back. |
 | `begin_returns`, `settle_returns` | Both always answer: no panic, no endless loop. |
@@ -102,6 +106,9 @@ Not proved:
 
 - **That two different writes never share a key**, a SHA-256 of the tool and its arguments. If they
   did, one would be held back that needn't be.
+- **Who said yes** (`lost_write_confirm`). The client says what the answer was. That it is to a
+  question min-mcp asked this caller about this call is checked by HMAC in `surface/confirm.rs`, and
+  tested.
 - **What counts as a known outcome**, and that every call asks first. Both are in
   `surface/sending.rs` and `backend.rs`, and tested. An answer below 500 settles a write. So does
   an MCP server's answer, error or not.

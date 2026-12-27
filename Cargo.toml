@@ -59,9 +59,10 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 # Official MCP SDK — serves both agent-facing transports (behind its
 # ServerHandler), while the surface, spec executor, and upstream clients stay
 # hand-rolled. `server` = ServerHandler; `transport-io` = stdio();
-# `transport-streamable-http-server` = the Streamable HTTP service (with SSE).
+# `transport-streamable-http-server` = the Streamable HTTP service (with SSE);
+# `elicitation` = asking a client from before 2026-07-28 (`lost_write_confirm`).
 rmcp = { version = "3", default-features = false, features = [
-    "server", "transport-io", "transport-streamable-http-server",
+    "server", "transport-io", "transport-streamable-http-server", "elicitation",
 ] }
 # HTTP runtime to drive rmcp's StreamableHttpService (a tower service) on a
 # TCP listener. Both are already in the tree via reqwest/rmcp.

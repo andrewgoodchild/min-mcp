@@ -62,7 +62,7 @@ impl Surface {
             let args = resolve_input(&step.input, &inputs, &outs);
             // A transport-level Err is folded into the same failure report: by
             // then earlier steps may have written, and the agent must hear which.
-            failure = match self.dispatch_reach(caller, &step.tool, args, &[], meta).await {
+            failure = match self.dispatch_reach(caller, &step.tool, args, &[], meta, None).await {
                 Ok((r, _)) if !r.get("isError").and_then(Value::as_bool).unwrap_or(false) => {
                     let payload = result_payload(&r, self.tool_from_spec(&step.tool));
                     for (name, path) in &step.output {

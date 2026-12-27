@@ -6,6 +6,13 @@ All notable changes to min-mcp. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+- **`lost_write_confirm`**: ask the person at the client whether to send a held write again,
+  rather than only refusing it. Works with clients that support MCP elicitation, from before and
+  after 2026-07-28; for others nothing changes. One yes sends one repeat of that one write, which
+  is part of what is proved about `lost_write_hold_s`. Off by default.
+
 ## [0.6.0] — 2026-12-27
 
 ### Added

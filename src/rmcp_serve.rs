@@ -25,6 +25,8 @@ use rmcp::model::{
     GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
     ReadResourceResult, ServerCapabilities, ServerConfig, Tool, CacheScope,
+    ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, InputRequest,
+    InputRequests, InputRequiredResult, InputResponses,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::io::stdio;
@@ -33,7 +35,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use crate::auth::{ClaimChecks, JwtVerifier};
 use crate::caller::Caller;
 use crate::config::TrustedHeaders;
-use crate::surface::Surface;
+use crate::surface::{Ask, Question, Reply, Said, Surface, ANSWER_WITHIN};
 
 /// How long a TLS handshake may take before the connection is dropped. Not
 /// configurable on purpose: it bounds an allocation no legitimate client comes
@@ -216,13 +218,78 @@ impl ServerHandler for MinMcpServer {
         // errors, upstream isError, timeouts, AND transport failures — as an
         // isError result (Ok), so the agent can reason about it. Only a failure
         // of min-mcp itself reaches the Err branch; `{:#}` keeps the cause chain.
-        let result = self
-            .surface
-            .call_with_meta(&caller, &name, args, meta.as_ref())
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))?;
-        Ok(value_to_call_result(&result).into())
+        let run = async |args: Value, ask: &Ask| {
+            let r = self.surface.call_with_meta(&caller, &name, args, meta.as_ref(), Some(ask)).await;
+            r.map(|r| value_to_call_result(&r)).map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))
+        };
+        let reply = request.request_state.map(|state| Reply { state, said: said(request.input_responses.as_ref()) });
+        let able = self.surface.confirms_lost_writes() && can_be_asked(&context);
+        let ask = Ask::new(able, reply);
+        let again = able.then(|| args.clone());
+        let result = run(args, &ask).await?;
+        let (Some(question), Some(args)) = (ask.into_question(), again) else { return Ok(result.into()) };
+        let params = ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            // three-tool mode wraps the tool's own arguments
+            message: message(&question, if self.surface.is_passthrough() { &args } else { &args["arguments"] }),
+            requested_schema: ElicitationSchema::new(Default::default()), // no fields: yes or no
+        };
+        // From 2026-07-28 the question is the result, and the client calls again
+        // with the answer. Before, the server asks while the call waits.
+        if context.protocol_version().is_some_and(|v| v >= ProtocolVersion::V_2026_07_28) {
+            let ask = InputRequest::Elicitation(ElicitRequest::new(params));
+            return Ok(InputRequiredResult::new(Some(InputRequests::from([(SEND_AGAIN.into(), ask)])), Some(question.state)).into());
+        }
+        let said = match context.peer.create_elicitation_with_timeout(params, Some(ANSWER_WITHIN)).await {
+            Ok(r) if r.action == ElicitationAction::Accept => Said::Yes,
+            Ok(r) if r.action == ElicitationAction::Decline => Said::No,
+            Ok(_) => Said::Closed,
+            Err(e) => {
+                crate::log_warn!("asking about a held write failed, so it stays held: {e}");
+                return Ok(result.into());
+            }
+        };
+        let ask = Ask::new(false, Some(Reply { state: question.state, said }));
+        Ok(run(args, &ask).await?.into())
     }
+}
+
+/// The name of the question about a held write, and of its answer.
+const SEND_AGAIN: &str = "send_again";
+
+/// How much of a write's arguments the person asked about it is shown.
+const SHOWN_ARGS_MAX: usize = 600;
+
+/// Can this client put a yes-or-no question to a person? An empty
+/// `elicitation` means forms, by the spec.
+fn can_be_asked(context: &RequestContext<RoleServer>) -> bool {
+    context.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.form.is_some() || e.url.is_none())
+}
+
+fn said(answers: Option<&InputResponses>) -> Said {
+    match answers.and_then(|a| a.get(SEND_AGAIN)).and_then(|a| a["action"].as_str()) {
+        Some("accept") => Said::Yes,
+        Some("decline") => Said::No,
+        Some("cancel") => Said::Closed,
+        _ => Said::Nothing,
+    }
+}
+
+/// The question about a held write. The agent chose the arguments, so they are
+/// shown as JSON, with nothing in them that would hide or reorder text, and
+/// after min-mcp's own words.
+fn message(q: &Question, args: &Value) -> String {
+    let ago = if q.sent_s_ago < 120 { format!("{} seconds", q.sent_s_ago) } else { format!("{} minutes", q.sent_s_ago / 60) };
+    let text: String = args.to_string().chars().map(|c| if crate::lint::is_hidden(c) || c.is_control() { '\u{fffd}' } else { c }).collect();
+    let mut shown: String = text.chars().take(SHOWN_ARGS_MAX).collect();
+    if shown.len() < text.len() {
+        shown.push_str(&format!("… (cut short: {} characters in all)", text.chars().count()));
+    }
+    format!(
+        "Send this again? {} was already called with the same arguments {ago} ago and no clear answer came back, so it \
+         may have gone through. If it did, sending it again does it twice.\n\nArguments: {shown}",
+        q.tool_id
+    )
 }
 
 /// Deserialize each entry of `listing[key]` individually, dropping (and
