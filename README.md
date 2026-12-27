@@ -1,17 +1,23 @@
-# min-mcp — make large OpenAPI specs usable by agents, and add tool search to stacks without it
+# min-mcp — safe writes, scopes and an audit trail between agents and the APIs they call
 
 [![CI](https://github.com/andrewgoodchild/min-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/andrewgoodchild/min-mcp/actions/workflows/ci.yml) ![License](https://img.shields.io/badge/license-Apache--2.0-blue) ![Language](https://img.shields.io/badge/rust-2021-orange) ![MCP](https://img.shields.io/badge/MCP-2026--07--28-6E56CF)
 
 A proxy for [Model Context Protocol](https://modelcontextprotocol.io) servers and
-OpenAPI specs, written in Rust. Deferred loading in modern clients covers a handful
-of ordinary MCP servers. It doesn't cover a large API with no MCP server, or a stack
-with no native tool search. min-mcp handles both: it mounts an OpenAPI spec as MCP
-tools, and a 17,000-operation API arrives as three searchable tools instead of a
-context bill. **Overlays** fix what's wrong on the way through: versioned,
-drift-checked patches that repair tools you can't edit and make a spec more usable,
-proven with `minmcp verify` in CI. And it runs where your agents run: behind the
-gateway you already have, with a caller identity per request, scopes and rate limits
-per caller, and an audit line per call.
+OpenAPI specs, written in Rust. It sits between your agents and the tools they call, and:
+
+- **doesn't send a write twice when nobody knows if the first one worked.** A payment times
+  out; did it go through? With `lost_write_hold_s`, the agent's retry is refused until the
+  answer is known or the hold runs out.
+- **lets no tool call past your rules.** Each goes through one gate that checks the caller's
+  scopes and your own policy engine. With `log_before_send`, it is in the audit log
+  before it leaves.
+- **fixes tools you can't edit**, with overlays that are checked against the live upstream, and
+  makes a 17,000-operation OpenAPI spec usable as three searchable tools.
+
+The code that makes those first two decisions, and the ones for rate limits, circuit breakers,
+the read cache and composites, is [formally proved](proofs/README.md): the Rust that ships is
+translated to Lean and checked there, not a model of it. The proofs cover those decisions, not
+the whole program, and the page says where they stop.
 
 ```
                           ┌─ overlay: patch schemas, rewrite errors, reshape responses
@@ -24,10 +30,17 @@ your gateway ──► minmcp ──► GitHub's MCP server (85 tools)
 
 ## Why
 
-Two things break as teams adopt MCP at scale. One of them is now being solved for
-you; the other isn't.
+Three things break as teams adopt MCP at scale. The last is now being solved for
+you; the others aren't.
 
-**1. The tools you depend on are broken, and you can't edit them.** The ecosystem
+**1. An agent repeats what it isn't sure of.** A write times out, or a gateway answers
+502. It may have gone through, and the natural next step is to try again: a second
+payment, a second ticket. Telling the model to check first helps until it doesn't.
+min-mcp can hold the repeat back instead, for any upstream, whether or not it supports
+idempotency keys. The hold is off by default, is in memory, and covers the same tool with
+the same arguments. → [Calls that may have happened](docs/transports-and-auth.md#calls-that-may-have-happened)
+
+**2. The tools you depend on are broken, and you can't edit them.** The ecosystem
 is rough — around [half of registry servers are effectively dead](https://rapidclaw.dev/blog/mcp-servers-dead-what-it-means-2026),
 descriptions routinely diverge from behavior, and by week two of production you
 hit *"errors the model can't act on… tools silently disappearing… responses
@@ -40,7 +53,7 @@ can rewrite a call's arguments and result, but that lives in one client's config
 reshape proxied tools, but in Python code. min-mcp's version is a declarative file,
 pinned to the schema it patched and checked against the live upstream.
 
-**2. The context tax — increasingly handled by your client.** Tool definitions are
+**3. The context tax — increasingly handled by your client.** Tool definitions are
 loaded into every request, and a typical [5–10 server stack burns 100,000–200,000
 tokens before the user types a character](https://agentmarketcap.ai/blog/2026/04/08/mcp-context-bloat-enterprise-scale-tool-definitions-agent-context-budget).
 Most major clients now defer loading and search on demand, so if you run a handful
@@ -49,7 +62,7 @@ of ordinary MCP servers, **your client may already cover this** — see
 limits actually bite. min-mcp still matters at the top end: mounting an API that
 has *no MCP server at all*, and catalogs past the size a client can defer.
 
-min-mcp does both, in that order: it **fixes** the tools you don't own (patch
+min-mcp does all three, in that order: it **guards** the calls, it **fixes** the tools you don't own (patch
 descriptions and schemas, rewrite unhelpful errors, reshape responses) as a
 drift-checked binding instead of a fork, and it **minifies** the surface so every
 tool stays reachable through a small searchable set.
@@ -136,10 +149,11 @@ development tool. What you turn on when it becomes infrastructure:
 | **Identity** | Per-request caller over HTTP: a validated bearer, or identity headers from a gateway. Scopes are default-deny once any rule exists |
 | **Revocation** | RFC 7662 introspection, so a validly-signed token can still be refused once revoked |
 | **Policy** | An external authorizer (OPA, Cedar, a warrant verifier) asked before every call with the caller, the tool and the arguments, Envoy `ext_authz` in shape. min-mcp is the gate, not the policy engine |
+| **Lost writes** | A write whose outcome is unknown isn't sent again while it is held (`lost_write_hold_s`) |
 | **Wire** | TLS on the listener, and mutual TLS — which is what makes trusting a gateway's identity headers sound rather than assumed |
 | **Bounds** | Request body, in-flight requests, concurrent upstream calls, connection deadlines, per-caller rate limits |
 | **Tool integrity** | Tool definitions checked for poisoning at startup; `strict` refuses to serve a flagged tool |
-| **Audit** | Every call recorded with its caller, and optionally HMAC-chained so tampering is detectable (`minmcp audit-verify`), with a keyed fingerprint of its arguments that names the call without logging them |
+| **Audit** | Every call recorded with its caller, refused ones included, and optionally HMAC-chained so tampering is detectable (`minmcp audit-verify`), with a keyed fingerprint of its arguments that names the call without logging them |
 | **Rollout** | `minmcp access` shows who can reach what and flags open defaults; scopes and rate limits can run `report_only`, logging what they would refuse before they do |
 | **Supply chain** | `cargo audit` on every push and weekly — it has already caught a TLS advisory filed against a dependency nothing had touched |
 
