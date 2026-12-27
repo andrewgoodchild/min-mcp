@@ -19,6 +19,9 @@
 //! - **Deleting** a line leaves a gap in `seq` and breaks the chain at the
 //!   following line, so removing the record of one call is not quiet either.
 //!
+//! What signs and accepts lines is in `audit_core`, and is proved (`proofs/`).
+//! This file is what surrounds it: the key, JSON, and the file itself.
+//!
 //! What it does not defend against: an attacker who has the KEY (they can forge
 //! freely), or one who truncates the tail and stops — the remaining prefix is
 //! internally consistent. Truncation is detectable only against an external
@@ -26,28 +29,42 @@
 //! gives you. The key belongs somewhere the proxy can read and an intruder on
 //! the log host cannot: `${vault:…}` or a mounted secret, not the config file.
 
+use crate::audit_core::{self as core, Log, Mac};
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::io::{ErrorKind, Write};
 
-/// Running chain state: the sequence number of the next line, and the MAC of
-/// the previous one.
-pub struct Chain {
-    key: ring::hmac::Key,
-    next_seq: u64,
-    prev_mac: String,
+/// The signing key, as the proved core uses it.
+struct LineKey(ring::hmac::Key);
+
+impl LineKey {
+    fn new(secret: &str) -> Self {
+        LineKey(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()))
+    }
 }
 
-/// The MAC of the very first line has no predecessor to cover; this stands in,
-/// so line 1 is chained by the same rule as every other line.
-const GENESIS: &str = "genesis";
+impl Mac for LineKey {
+    fn tag(&self, text: &[u8]) -> [u8; 64] {
+        let mut tag = [0; 64];
+        tag.copy_from_slice(hex(ring::hmac::sign(&self.0, text).as_ref()).as_bytes());
+        tag
+    }
+}
+
+/// Lines waiting for a sink that refuses them are kept up to this many bytes.
+/// Past it a line is counted instead, and an `audit_gap` line says how many.
+const MAX_PENDING: usize = 1024 * 1024;
+
+/// A signed log being written.
+pub struct Chain {
+    key: LineKey,
+    log: Log,
+    lost: u64,
+}
 
 impl Chain {
     pub fn new(secret: &str) -> Self {
-        Chain {
-            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()),
-            next_seq: 1,
-            prev_mac: GENESIS.to_string(),
-        }
+        Chain { key: LineKey::new(secret), log: Log { tip: core::genesis(), pending: Vec::new() }, lost: 0 }
     }
 
     /// Resume from a log this process is appending to.
@@ -55,54 +72,140 @@ impl Chain {
     /// Without this a restart would start a second chain at seq 1 in the middle
     /// of the file, and verification would read that as tampering — the feature
     /// would cry wolf on every deploy.
+    ///
+    /// A last line that was cut short, because the process died or the disk
+    /// filled while it was written, is removed: nothing can follow it otherwise.
     pub fn resume_from(&mut self, path: &str) -> Result<()> {
-        let last = match last_line(path) {
+        let reading = || format!("reading the end of {path} to continue its chain");
+        let mut last = match last_line(path) {
             Ok(Some(l)) => l,
             Ok(None) => return Ok(()),
             // No log yet. Any other failure is not "empty": starting again at 1
             // would write the false alarm this function exists to prevent.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e).with_context(|| format!("reading the end of {path} to continue its chain")),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(reading),
         };
-        let v: Value = serde_json::from_slice(&last)
-            .with_context(|| format!("the last line of {path} is not JSON; refusing to chain onto it"))?;
-        let (Some(seq), Some(mac)) = (v.get("seq").and_then(Value::as_u64), v.get("mac").and_then(Value::as_str))
-        else {
-            bail!(
-                "{path} already has audit lines without `seq`/`mac`. Chaining onto an unsigned \
-                 log would imply the earlier lines were protected too — rotate the file first."
-            );
-        };
-        self.next_seq = seq + 1;
-        self.prev_mac = mac.to_string();
+        // Only what is plainly the start of one of our lines: `log_file` may
+        // point at something else by mistake, and that is not ours to cut.
+        if !last.ended && last.text.starts_with(br#"{"ts_ms":"#) && serde_json::from_slice::<Value>(&last.text).is_err() {
+            let before = last_line_before(path, last.start).with_context(reading)?;
+            if let Some(b) = &before {
+                tip_after(path, &b.text)?; // refuses, before anything is cut
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.set_len(last.start))
+                .with_context(|| format!("removing the unfinished last line of {path}"))?;
+            crate::log_error!("{path}: its last line was cut short ({} bytes); removed it to continue the log", last.text.len());
+            match before {
+                Some(b) => last = b,
+                None => return Ok(()),
+            }
+        }
+        self.log.tip = tip_after(path, &last.text)?;
+        // Whole, but for its line end: still owed to the file.
+        self.log.pending = if last.ended { Vec::new() } else { b"\n".to_vec() };
         Ok(())
     }
 
-    /// Stamp `line` with its sequence number and MAC, in place.
-    pub fn stamp(&mut self, line: &mut Value) {
-        let seq = self.next_seq;
-        if let Some(obj) = line.as_object_mut() {
-            obj.remove("mac"); // so that ours is the last field, where `verify` looks
-            obj.insert("seq".into(), Value::from(seq));
+    /// Sign `line`, and write it and whatever is still owed from before.
+    ///
+    /// On an error the line is kept, and goes out ahead of the next one: a line
+    /// skipped would leave a gap that reads as tampering ever after.
+    pub fn write(&mut self, line: Value, sink: &mut impl Write) -> std::io::Result<()> {
+        let owed = self.flush(sink);
+        if self.log.pending.len() > MAX_PENDING {
+            self.lost += 1;
+            return owed;
         }
-        let mac = mac_for(&self.key, &self.prev_mac, seq, &line.to_string());
-        if let Some(obj) = line.as_object_mut() {
-            obj.insert("mac".into(), Value::from(mac.clone()));
+        if self.lost > 0 {
+            let gap = json!({"ts_ms": line.get("ts_ms"), "event": "audit_gap", "lines_lost": self.lost});
+            self.add(gap)?;
+            self.lost = 0;
         }
-        self.next_seq = seq + 1;
-        self.prev_mac = mac;
+        self.add(line)?;
+        self.flush(sink)
     }
+
+    fn add(&mut self, mut line: Value) -> std::io::Result<()> {
+        if let Some(obj) = line.as_object_mut() {
+            obj.insert("seq".into(), Value::from(self.log.tip.seq));
+        }
+        // JSON text has no line break in it, and an object's ends in a brace.
+        match self.log.add(&self.key, line.to_string().as_bytes()) {
+            true => Ok(()),
+            false => Err(std::io::Error::new(ErrorKind::InvalidInput, "not a JSON object")),
+        }
+    }
+
+    fn flush(&mut self, sink: &mut impl Write) -> std::io::Result<()> {
+        let mut sent = 0;
+        let mut result = Ok(());
+        while sent < self.log.pending.len() {
+            match sink.write(&self.log.pending[sent..]) {
+                Ok(0) => result = Err(ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    sent += n;
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => result = Err(e),
+            }
+            break;
+        }
+        self.log.wrote(sent);
+        result
+    }
+}
+
+/// The tip after `line`, the last whole one of `path`.
+fn tip_after(path: &str, line: &[u8]) -> Result<core::Tip> {
+    let v: Value = serde_json::from_slice(line)
+        .with_context(|| format!("the last line of {path} is not JSON; refusing to chain onto it"))?;
+    let (Some(seq), Some(mac)) = (v.get("seq").and_then(Value::as_u64), v.get("mac").and_then(Value::as_str))
+    else {
+        bail!(
+            "{path} already has audit lines without `seq`/`mac`. Chaining onto an unsigned \
+             log would imply the earlier lines were protected too — rotate the file first."
+        );
+    };
+    match core::resume(line, seq) {
+        Some(tip) if tip.prev == mac.as_bytes() => Ok(tip),
+        _ => bail!("the last line of {path} does not end with its `mac`; refusing to chain onto it"),
+    }
+}
+
+/// The end of a log: its last line that isn't blank.
+struct LastLine {
+    text: Vec<u8>,
+    /// Where it starts in the file.
+    start: u64,
+    /// Whether a line break follows it.
+    ended: bool,
 }
 
 /// The last non-blank line of a file, read from its end: a log is resumed on
 /// every start and may be gigabytes.
-fn last_line(path: &str) -> std::io::Result<Option<Vec<u8>>> {
+fn last_line(path: &str) -> std::io::Result<Option<LastLine>> {
+    last_line_before(path, u64::MAX)
+}
+
+/// The same, as if the file stopped at `end`.
+fn last_line_before(path: &str, end: u64) -> std::io::Result<Option<LastLine>> {
     use std::io::{Read, Seek, SeekFrom};
     const BLOCK: u64 = 64 * 1024;
     let mut f = std::fs::File::open(path)?;
-    let mut start = f.seek(SeekFrom::End(0))?;
+    let mut start = f.seek(SeekFrom::End(0))?.min(end);
     let mut tail: Vec<u8> = Vec::new();
-    while start > 0 {
+    loop {
+        let stop = tail.trim_ascii_end().len();
+        let line = tail[..stop].iter().rposition(|&b| b == b'\n').map(|nl| nl + 1);
+        if let Some(from) = line.or((start == 0).then_some(0)) {
+            let text = tail[from..stop].to_vec();
+            let ended = tail[stop..].contains(&b'\n');
+            return Ok((!text.is_empty()).then_some(LastLine { text, start: start + from as u64, ended }));
+        }
         let take = start.min(BLOCK);
         start -= take;
         f.seek(SeekFrom::Start(start))?;
@@ -110,33 +213,7 @@ fn last_line(path: &str) -> std::io::Result<Option<Vec<u8>>> {
         f.read_exact(&mut block)?;
         block.append(&mut tail);
         tail = block;
-        let end = tail.trim_ascii_end().len();
-        if let Some(nl) = tail[..end].iter().rposition(|&b| b == b'\n') {
-            return Ok(Some(tail[nl + 1..end].to_vec()));
-        }
     }
-    let only = tail.trim_ascii();
-    Ok((!only.is_empty()).then(|| only.to_vec()))
-}
-
-/// The MAC of one line: HMAC-SHA256 over the previous MAC, the sequence number,
-/// and `body`, the line's text without its `mac` field.
-///
-/// `mac` is excluded because it is the output; `seq` is covered explicitly as
-/// well as being in the body, so a line cannot be moved to another position
-/// without breaking.
-fn mac_for(key: &ring::hmac::Key, prev: &str, seq: u64, body: &str) -> String {
-    hex(ring::hmac::sign(key, format!("{prev}\u{1f}{seq}\u{1f}{body}").as_bytes()).as_ref())
-}
-
-/// The text that a line's MAC covers, given the line as it stands in the file.
-/// None if the line does not end with exactly this `mac`, as `stamp` leaves it.
-///
-/// Text and not parsed JSON: a parser drops what a reader of the file still
-/// sees. Given `"caller":"alice","caller":"mallory"` it keeps mallory, so a MAC
-/// over what it kept would pass a line that anyone reading takes for alice's.
-fn signed_body(line: &str, mac: &str) -> Option<String> {
-    Some(format!("{}}}", line.strip_suffix(&format!(r#","mac":"{mac}"}}"#))?))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -199,9 +276,8 @@ impl Verdict {
 pub fn verify(path: &str, secret: &str) -> Result<Verdict> {
     use std::io::BufRead;
     let file = std::fs::File::open(path).with_context(|| format!("reading {path}"))?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-    let mut prev = GENESIS.to_string();
-    let mut expect_seq = 1u64;
+    let key = LineKey::new(secret);
+    let mut tip = core::genesis();
     let mut failures = Vec::new();
     let mut lines = 0usize;
 
@@ -220,28 +296,25 @@ pub fn verify(path: &str, secret: &str) -> Result<Verdict> {
                 break; // the chain cannot continue past a line we cannot read
             }
         };
+        // Read as JSON only to say what is wrong. What passes is up to the core,
+        // which goes by the text: a parser drops what a reader of the file still
+        // sees, such as the first of two fields with the same name.
         let seq = v.get("seq").and_then(Value::as_u64);
-        let mac = v.get("mac").and_then(Value::as_str).map(str::to_string);
-        let (Some(seq), Some(mac)) = (seq, mac) else {
+        let (Some(seq), Some(_)) = (seq, v.get("mac").and_then(Value::as_str)) else {
             failures.push((n, "no `seq`/`mac` — the line is unsigned".into()));
             break;
         };
-        if seq != expect_seq {
+        if seq != tip.seq {
             // A gap means lines were removed; a repeat means they were spliced.
-            failures.push((n, format!("sequence jumped: expected {expect_seq}, found {seq}")));
+            failures.push((n, format!("sequence jumped: expected {}, found {seq}", tip.seq)));
             break;
         }
         // Only space around a line is let through, such as a copy's CRLF.
-        let genuine = std::str::from_utf8(raw.trim_ascii())
-            .ok()
-            .and_then(|line| signed_body(line, &mac))
-            .is_some_and(|body| mac_for(&key, &prev, seq, &body) == mac);
-        if !genuine {
+        let Some(next) = core::check(&key, &tip, raw.trim_ascii()) else {
             failures.push((n, "MAC does not match — this line was altered, or the one before it was".into()));
             break;
-        }
-        prev = mac;
-        expect_seq = seq + 1;
+        };
+        tip = next;
     }
     Ok(Verdict { lines, failures })
 }
@@ -249,7 +322,6 @@ pub fn verify(path: &str, secret: &str) -> Result<Verdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     const KEY: &str = "audit-key";
 
@@ -265,6 +337,103 @@ mod tests {
         p.to_string_lossy().into_owned()
     }
 
+    /// What `line` is once signed.
+    fn stamp(chain: &mut Chain, line: &mut Value) {
+        let mut out = Vec::new();
+        chain.write(line.take(), &mut out).unwrap();
+        *line = serde_json::from_slice(&out).unwrap();
+    }
+
+    /// A disk with `room` bytes left, that takes a few at a time.
+    struct Disk {
+        file: Vec<u8>,
+        room: usize,
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(7).min(self.room);
+            if n == 0 {
+                return Err(ErrorKind::StorageFull.into());
+            }
+            self.file.extend_from_slice(&buf[..n]);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn events(file: &[u8]) -> Vec<Value> {
+        file.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_disk_that_fills_up_and_recovers_leaves_a_log_that_verifies() {
+        let path = tmp("full-disk");
+        for room in 0..400 {
+            let (mut chain, mut disk) = (Chain::new(KEY), Disk { file: Vec::new(), room });
+            for i in 0..3 {
+                let _ = chain.write(json!({"ts_ms": i, "event": "call"}), &mut disk);
+            }
+            disk.room = usize::MAX;
+            chain.write(json!({"ts_ms": 3, "event": "call"}), &mut disk).unwrap();
+            assert_eq!(events(&disk.file).len(), 4, "room {room}: every line gets there in the end");
+            std::fs::write(&path, &disk.file).unwrap();
+            assert!(verify(&path, KEY).unwrap().ok(), "room {room}");
+        }
+    }
+
+    #[test]
+    fn a_log_cut_short_at_any_byte_can_be_continued() {
+        let whole = std::fs::read(write_log("cut-whole", 3)).unwrap();
+        let path = tmp("cut");
+        for len in 0..=whole.len() {
+            std::fs::write(&path, &whole[..len]).unwrap();
+            let mut chain = Chain::new(KEY);
+            // Too little left to know the line for one of ours.
+            let after_break = whole[..len].iter().rev().take_while(|b| **b != b'\n').count();
+            if (1..9).contains(&after_break) {
+                assert!(chain.resume_from(&path).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), &whole[..len], "refused, so left alone");
+                continue;
+            }
+            chain.resume_from(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            chain.write(json!({"ts_ms": 9, "event": "call"}), &mut f).unwrap();
+            let v = verify(&path, KEY).unwrap();
+            assert!(v.ok(), "cut at {len}: {:?}", v.failures);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_our_log_is_never_cut() {
+        for text in ["my notes", "{\"ts_ms\":1}\n{\"ts_ms\":2,\"ev", "a\nb\n{\"ts_ms\":"] {
+            let path = tmp("not-ours");
+            std::fs::write(&path, text).unwrap();
+            assert!(Chain::new(KEY).resume_from(&path).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn lines_past_the_limit_are_counted_in_the_log() {
+        let (mut chain, mut disk) = (Chain::new(KEY), Disk { file: Vec::new(), room: 0 });
+        let big = "x".repeat(MAX_PENDING);
+        for i in 0..4 {
+            assert!(chain.write(json!({"ts_ms": i, "event": "call", "pad": big}), &mut disk).is_err());
+        }
+        disk.room = usize::MAX;
+        chain.write(json!({"ts_ms": 4, "event": "call"}), &mut disk).unwrap();
+        let ev = events(&disk.file);
+        assert_eq!(ev.iter().map(|e| e["event"].as_str().unwrap()).collect::<Vec<_>>(), ["call", "audit_gap", "call"]);
+        assert_eq!(ev[1]["lines_lost"], json!(3));
+        let path = tmp("gap");
+        std::fs::write(&path, &disk.file).unwrap();
+        assert!(verify(&path, KEY).unwrap().ok());
+    }
+
     /// Write `n` chained lines, returning the path.
     fn write_log(name: &str, n: usize) -> String {
         let path = tmp(name);
@@ -272,7 +441,7 @@ mod tests {
         let mut out = String::new();
         for i in 0..n {
             let mut line = json!({"ts_ms": 1000 + i, "event": "call", "caller": "alice", "tool_id": format!("t{i}")});
-            chain.stamp(&mut line);
+            stamp(&mut chain, &mut line);
             out.push_str(&format!("{line}\n"));
         }
         std::fs::write(&path, out).unwrap();
@@ -400,7 +569,7 @@ mod tests {
                 o.remove("seq");
                 o.remove("mac");
             }
-            forged.stamp(&mut v);
+            stamp(&mut forged, &mut v);
             out.push_str(&format!("{v}\n"));
         }
         std::fs::write(&path, out).unwrap();
@@ -415,7 +584,7 @@ mod tests {
         let mut chain = Chain::new(KEY);
         chain.resume_from(&path).unwrap();
         let mut line = json!({"ts_ms": 9999, "event": "call", "caller": "bob"});
-        chain.stamp(&mut line);
+        stamp(&mut chain, &mut line);
         assert_eq!(line["seq"], json!(4), "sequence continues rather than restarting");
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str(&format!("{line}\n"));
@@ -439,7 +608,7 @@ mod tests {
         let mut chain = Chain::new(KEY);
         chain.resume_from("/nonexistent/minmcp/audit.ndjson").unwrap();
         let mut line = json!({"event": "call"});
-        chain.stamp(&mut line);
+        stamp(&mut chain, &mut line);
         assert_eq!(line["seq"], json!(1));
     }
 
@@ -460,13 +629,13 @@ mod tests {
         chain.resume_from(&path).unwrap();
         for (pad, tail) in [(200_000, "\n"), (10, "\n\n  \n")] {
             let mut line = json!({"event": "call", "pad": "x".repeat(pad)});
-            chain.stamp(&mut line);
+            stamp(&mut chain, &mut line);
             let mut text = std::fs::read_to_string(&path).unwrap();
             text.push_str(&format!("{line}{tail}"));
             std::fs::write(&path, text).unwrap();
             let mut resumed = Chain::new(KEY);
             resumed.resume_from(&path).unwrap();
-            assert_eq!((resumed.next_seq, &resumed.prev_mac), (chain.next_seq, &chain.prev_mac));
+            assert_eq!((resumed.log.tip.seq, &resumed.log.tip.prev), (chain.log.tip.seq, &chain.log.tip.prev));
         }
         assert!(verify(&path, KEY).unwrap().ok());
     }

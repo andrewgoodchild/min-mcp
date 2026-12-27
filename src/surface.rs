@@ -345,7 +345,14 @@ impl Surface {
             }
         }
         if let Some(chain) = &mut chain {
-            chain.stamp(&mut line);
+            let written = match sink {
+                AuditSink::File(f) => chain.write(line, &mut *lock(f)),
+                AuditSink::Stderr => chain.write(line, &mut std::io::stderr().lock()),
+            };
+            if let Err(e) = written {
+                crate::log_error!("audit line not written ({event}): {e}. Kept, to go ahead of the next one");
+            }
+            return;
         }
         // One write per line, so nothing sharing the sink lands inside it.
         use std::io::Write;

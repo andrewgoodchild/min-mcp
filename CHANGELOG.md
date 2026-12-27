@@ -58,6 +58,10 @@ All notable changes to min-mcp. Format loosely follows
 - **Audit lines are written in chain order.** Two concurrent calls could swap lines in the file,
   which `audit-verify` reports as tampering. It also gives the file's real line numbers, and
   neither it nor a restart reads the whole log into memory.
+- **The core of the audit log is proved.** The Rust that signs lines and decides what
+  `audit-verify` accepts is translated to Lean and checked there: a log min-mcp wrote passes,
+  and one that passes was not changed, reordered or cut in the middle, assuming HMAC-SHA256
+  can't be forged. See `proofs/README.md` for the rest of what is assumed.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the
@@ -69,6 +73,10 @@ All notable changes to min-mcp. Format loosely follows
 
 ### Fixed
 
+- **A signed audit log survives a failed write and a crash.** One line the disk refused made
+  every later line fail `audit-verify`. It is now kept and written ahead of the next one (up to
+  1 MiB; past that an `audit_gap` line says how many were lost). A last line cut short by a
+  crash stopped min-mcp from starting; it is removed, with an error in the server's own log.
 - **A composite checks its `inputs` before the first step.** A missing required input was found
   by the step that used it, after earlier steps had written. `fields` now applies to composites.
 - **A paginated list that stops at `max_pages` says it is incomplete.** It reported

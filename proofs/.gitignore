@@ -1,0 +1,4 @@
+# Proof tools, installed by proofs/setup.sh
+.tools/
+.lake/
+target/
