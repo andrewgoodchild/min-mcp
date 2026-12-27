@@ -181,6 +181,13 @@ tool its upstream doesn't mark read-only, as listed when the run began, and an a
 error counts as "nothing happened". Not proved: that a step gets the right arguments, or anything
 about a second run.
 
+## Kept up to date
+
+CI doesn't run the proofs, whose tools take 15 GB. It runs `fresh.sh`, which fails if the Rust, its
+translation or a proof has changed since `check.sh` last passed, by the hashes that `check.sh`
+writes to `checked.sha256`. Those can be edited by hand: it guards against forgetting, not against
+someone who means to.
+
 ## What you trust
 
 The Rust compiler, the translation by Charon and Aeneas with its models of slices and vectors, and

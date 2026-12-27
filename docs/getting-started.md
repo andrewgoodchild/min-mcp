@@ -194,7 +194,8 @@ the bundled 4-operation spec:
 ```sh
 ./target/release/minmcp help --config examples/demo-overlays.yaml acme.widgets/create   # the patched schema
 ./target/release/minmcp map  --config examples/demo-overlays.yaml                       # which tools an overlay touched
-./target/release/minmcp lint --config examples/demo-overlays.yaml                       # best-practice smells
+./target/release/minmcp lint --config examples/demo-raw.yaml                            # the spec as it comes: one tool flagged
+./target/release/minmcp lint --config examples/demo-overlays.yaml                       # with the overlays: none
 ```
 
 Read [`examples/demo-overlays.yaml`](../examples/demo-overlays.yaml) — it is

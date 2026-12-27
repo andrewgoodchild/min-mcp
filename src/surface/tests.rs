@@ -1444,6 +1444,87 @@ async fn report_only_scopes_let_the_call_through_and_log_what_they_would_deny() 
     let _ = std::fs::remove_file(&path);
 }
 
+fn events(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn every_refused_call_is_logged() {
+    let yaml = "mode: three_tool\nupstreams: []\nscopes:\n  rules:\n    - scope: w\n      tools: [\"up.*\"]\n";
+    let (s, path) = logged_surface(yaml, "refused");
+    let alice = Caller::new(vec!["other".into()], Some("alice".into()));
+    let bob = Caller::new(vec!["w".into()], Some("bob".into()));
+    let long = "é".repeat(5000);
+    let texts = [
+        (&alice, json!({"tool_id": "up.X", "arguments": {"name": "s3cret"}})),
+        (&alice, json!({"tool_id": "up.Y", "arguments": {}})),
+        (&alice, json!({"tool_id": long, "arguments": {}})),
+        (&bob, json!({"tool_id": "up.X", "arguments": {"nam": "s3cret"}})),
+        (&bob, json!({"tool_id": "up.X", "arguments": 7})),
+        (&bob, json!({"arguments": {}})),
+    ];
+    let mut said = vec![];
+    for (who, call) in texts {
+        let r = s.call(who, "call_tool", call).await.unwrap();
+        assert_eq!(r["isError"], true, "{r}");
+        said.push(result_text(&r).to_string());
+    }
+    // to the caller a hidden tool still looks like one that isn't there
+    assert_eq!(said[0].replace("up.X", "up.Y"), said[1]);
+    let log = events(&path);
+    let brief: Vec<_> = log.iter().map(|e| (e["caller"].as_str().unwrap(), e["event"].as_str().unwrap())).collect();
+    assert_eq!(
+        brief,
+        [("alice", "denied"), ("alice", "unknown_tool"), ("alice", "unknown_tool"), ("bob", "refused"), ("bob", "refused"), ("bob", "refused")]
+    );
+    assert_eq!((&log[0]["tool_id"], &log[0]["scopes"]), (&json!("up.X"), &json!(["other"])));
+    assert!(log[2]["tool_id"].as_str().unwrap().len() < 250, "a caller can't fill the log with one id");
+    assert_eq!((&log[3]["reason"], &log[3]["field"]), (&json!("preflight"), &json!("name")));
+    assert!(!log.iter().any(|e| e.to_string().contains("s3cret")));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn calls_of_tools_a_caller_cannot_see_count_against_its_limits() {
+    for limit in ["per_caller", "per_tool"] {
+        let yaml = format!(
+            "mode: three_tool\nupstreams: []\nscopes:\n  rules:\n    - scope: w\n      tools: [\"up.*\"]\n\
+             rate_limits:\n  {limit}: {{calls: 2, per_s: 60}}\n"
+        );
+        let (s, path) = logged_surface(&yaml, &format!("refused_{limit}"));
+        let alice = Caller::new(vec![], Some("alice".into()));
+        let mut limited = 0;
+        // hidden and made-up ids share one budget, so guessing doesn't start a new one
+        for i in 0..51 {
+            let id = if i % 2 == 0 { "up.X".to_string() } else { format!("up.Guess{i}") };
+            let r = s.call(&alice, "call_tool", json!({"tool_id": id, "arguments": {}})).await.unwrap();
+            limited += usize::from(result_text(&r).starts_with("RATE_LIMITED"));
+        }
+        assert_eq!(limited, 49, "{limit}");
+        let log = events(&path);
+        assert_eq!(log.len(), 51, "each has its line");
+        assert_eq!(log.iter().filter(|e| e["event"] == "rate_limited").count(), 49);
+        let bob = Caller::new(vec!["w".into()], Some("bob".into()));
+        let r = s.call(&bob, "call_tool", json!({"tool_id": "up.X", "arguments": {}})).await.unwrap();
+        assert!(result_text(&r).starts_with("PREFLIGHT_ERROR"), "another caller isn't affected");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_passthrough_tool_is_refused_logged_and_counted() {
+    let yaml = "mode: passthrough\nupstreams: []\nscopes:\n  rules:\n    - scope: w\n      tools: [\"up.*\"]\n\
+                rate_limits:\n  per_caller: {calls: 1, per_s: 60}\n";
+    let (mut s, path) = logged_surface(yaml, "refused_pass");
+    s.cat_mut().exposed.insert("X".into(), "up.X".into());
+    let alice = Caller::new(vec![], Some("alice".into()));
+    assert!(result_text(&s.call(&alice, "X", json!({})).await.unwrap()).starts_with("unknown tool"));
+    assert!(result_text(&s.call(&alice, "X", json!({})).await.unwrap()).starts_with("RATE_LIMITED"));
+    let log = events(&path);
+    assert_eq!((log.len(), &log[0]["event"], &log[1]["event"]), (2, &json!("denied"), &json!("rate_limited")));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn report_only_rate_limits_count_but_never_refuse() {
     let yaml = "mode: three_tool\nupstreams: []\nrate_limits:\n  report_only: true\n  per_caller: {calls: 1, per_s: 60}\n";

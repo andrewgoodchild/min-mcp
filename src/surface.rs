@@ -644,6 +644,7 @@ impl Surface {
             }
             "call_tool" if meta_tools => {
                 let Some(id) = args.get("tool_id").and_then(Value::as_str) else {
+                    self.log_refused(caller, "", "bad_arguments", &json!({"field": "tool_id"}), None);
                     return Ok(bad_arg("call_tool requires a 'tool_id' string"));
                 };
                 let id = id.to_string();
@@ -661,6 +662,7 @@ impl Surface {
                     }
                 }
                 let Some(inner) = call_arguments(args.get("arguments")) else {
+                    self.log_refused(caller, &id, "bad_arguments", &json!({"field": "arguments"}), None);
                     return Ok(bad_arg("call_tool 'arguments' must be a JSON object"));
                 };
                 // optional GraphQL-style field projection to shrink the response
@@ -686,6 +688,9 @@ impl Surface {
                 // like one that does not exist.
                 let cat = self.cat();
                 let Some(id) = cat.exposed.get(name).filter(|id| self.allowed(caller, id)).cloned() else {
+                    if let Some(limited) = self.refuse_unseen(caller, name, cat.exposed.contains_key(name)) {
+                        return Ok(limited);
+                    }
                     let visible_names = cat
                         .exposed
                         .iter()
