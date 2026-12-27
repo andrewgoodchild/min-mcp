@@ -9,9 +9,11 @@ use crate::write_core::Answer;
 /// writes are refused: forgetting one could let it be sent twice.
 const HELD_WRITES_MAX: usize = 10_000;
 
-/// Which write this is: the tool and the arguments as they go upstream. A
+pub(super) type CallKey = [u8; 32];
+
+/// Which call this is: the tool and the arguments as they go upstream. A
 /// digest, because injected secrets are among them.
-fn write_key(tool_id: &str, args: &Value) -> [u8; 32] {
+pub(super) fn call_key(tool_id: &str, args: &Value) -> CallKey {
     let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     h.update(&(tool_id.len() as u64).to_le_bytes());
     h.update(tool_id.as_bytes());
@@ -26,7 +28,7 @@ fn write_key(tool_id: &str, args: &Value) -> [u8; 32] {
 pub(super) struct Sending(Option<u64>);
 
 impl Surface {
-    fn uptime_ms(&self) -> u64 {
+    pub(super) fn uptime_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
@@ -48,7 +50,7 @@ impl Surface {
         let hold_ms = self.config.lost_write_hold_s.saturating_mul(1000);
         let mut number = None;
         if hold_ms > 0 && !read_only {
-            let key = write_key(tool_id, args);
+            let key = call_key(tool_id, args);
             let (answer, now) = {
                 let mut writes = lock(&self.writes);
                 let now = self.uptime_ms(); // under the lock, so it never goes back

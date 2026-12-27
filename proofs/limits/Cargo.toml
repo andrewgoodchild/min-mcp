@@ -1,0 +1,11 @@
+# The rate limit's bucket on its own, for the prover. Not published, and not built by min-mcp.
+[package]
+name = "limits"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/limit_core.rs"
+
+[workspace]

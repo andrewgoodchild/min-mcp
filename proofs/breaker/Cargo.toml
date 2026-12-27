@@ -1,0 +1,11 @@
+# The circuit breaker on its own, for the prover. Not published, and not built by min-mcp.
+[package]
+name = "breaker"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/breaker_core.rs"
+
+[workspace]

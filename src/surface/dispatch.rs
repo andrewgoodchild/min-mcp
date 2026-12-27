@@ -176,18 +176,13 @@ impl Surface {
         // trace id differs on every request), and a tool whose answer depends
         // on it has no business being cached.
         let cacheable = self.cache_allowed(tool_id, read_only);
-        let cache_key =
-            cacheable.then(|| (tool_id.to_string(), cache::args_digest(&arguments)));
-        let ttl = std::time::Duration::from_secs(self.config.read_cache_ttl_s);
+        let cache_key = cacheable.then(|| sending::call_key(tool_id, &arguments));
         // A call is a "read" for coherence purposes if the upstream says so or
         // an overlay opted it into the cache; anything else is assumed to write.
         let is_read = read_only == Some(true) || cacheable;
-        let cached: Option<Value> = cache_key.as_ref().and_then(|k| {
-            let cache = lock(&self.read_cache);
-            cache.get(k).filter(|(at, _)| at.elapsed() < ttl).map(|(_, v)| v.clone())
-        });
+        let cached: Option<Value> = cache_key.as_ref().and_then(|k| self.cached(k));
         let from_cache = cached.is_some();
-        let epoch = self.cache_epoch(idx); // before the read goes out
+        let began = self.read_began(idx); // before the read goes out
         let mut _bust = None;
         let mut was_probe = false;
         let mut reach = Reach::Answered;
@@ -197,11 +192,11 @@ impl Surface {
                 // Circuit breaker: refuse locally while open — an agent must not
                 // burn turns re-calling a tool that fails identically (law 6,
                 // made structural). A cache hit above never reaches this gate.
-                if let Some(b) = breaker_cfg {
+                if breaker_cfg.is_some() {
                     let decision = lock(&self.breakers)
                         .entry(tool_id.to_string())
                         .or_default()
-                        .check(b, Instant::now());
+                        .check(Instant::now());
                     match decision {
                         breaker::Decision::Block { failures, retry_in_s } => {
                             self.log_event(caller, "breaker", json!({"tool_id": tool_id, "state": "open"}));
@@ -325,7 +320,7 @@ impl Surface {
                 if let Some(k) = cache_key {
                     const CACHE_ENTRY_MAX_BYTES: usize = 262_144;
                     if json_len(&result) <= CACHE_ENTRY_MAX_BYTES {
-                        self.cache_read(k, idx, epoch, &result);
+                        self.cache_read(k, idx, began, &result);
                     }
                 }
             }
@@ -507,10 +502,10 @@ impl Surface {
                 )
             }),
         ];
-        let mut charged: Vec<(&String, crate::config::Limit)> = Vec::new();
+        let mut charged: Vec<&String> = Vec::new();
         for (key, limit, message, enforced) in tiers.iter().flatten() {
             let Err(retry_in_s) = self.limits.take(key, *limit, now) else {
-                charged.push((key, *limit));
+                charged.push(key);
                 continue;
             };
             // Report-only: the bucket behaves exactly as it would enforced (a
@@ -524,8 +519,8 @@ impl Surface {
                 );
                 continue;
             }
-            for (k, l) in charged {
-                self.limits.refund(k, l, now);
+            for k in charged {
+                self.limits.refund(k, now);
             }
             return Some((message.clone(), retry_in_s));
         }

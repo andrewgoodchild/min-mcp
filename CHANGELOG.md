@@ -76,6 +76,8 @@ All notable changes to min-mcp. Format loosely follows
 - **Every tool call now goes through one proved gate** (`src/gate_core.rs`). The function that
   sends a call needs a permit that nothing else can make, so a new code path can't forget the
   scopes or the authorizer. No behavior changes.
+- **Rate limits and circuit breakers are proved**, and count in whole numbers.
+- **The read cache is proved** never to give an answer from before the last write to that upstream.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the
@@ -87,6 +89,9 @@ All notable changes to min-mcp. Format loosely follows
 
 ### Fixed
 
+- **A rate limit longer than ten minutes could start again early.** With over 10,000 callers and
+  tools in use, a bucket unused for ten minutes was dropped, spent or not. Only one that is full
+  again is dropped now. Overlapping calls could also be credited the same stretch of time twice.
 - **A signed audit log survives a failed write and a crash.** One line the disk refused made
   every later line fail `audit-verify`. It is now kept and written ahead of the next one (up to
   1 MiB; past that an `audit_gap` line says how many were lost). A last line cut short by a

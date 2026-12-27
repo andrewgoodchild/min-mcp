@@ -1,7 +1,8 @@
 //! Idempotent-read cache policy: what may be cached, and write-through
-//! invalidation. The cache itself lives on `Surface`; the TTL/insert flow
-//! is in `dispatch` (it is call-path logic, not policy).
+//! invalidation. Which answers may be given again is in `cache_core`, and is
+//! proved (`proofs/`).
 
+use super::sending::CallKey;
 use super::*;
 
 /// Read-cache size bound (entries, not bytes — results are already capped).
@@ -47,14 +48,6 @@ pub(crate) fn canonical_args(v: &Value) -> String {
     out
 }
 
-/// The arguments' part of a cache key: a digest, because injected
-/// `user_supplied` secrets are among them and would otherwise sit in memory for
-/// as long as the entry does.
-pub(super) fn args_digest(args: &Value) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA256, canonical_args(args).as_bytes());
-    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Drops an upstream's cached reads when it goes out of scope. Held across a
 /// write, so they go even if the caller hangs up mid-call and the write commits
 /// with nobody waiting for it.
@@ -67,44 +60,31 @@ impl Drop for BustOnDrop<'_> {
 }
 
 impl Surface {
-    /// See `Surface::cache_epoch`.
-    pub(super) fn cache_epoch(&self, idx: usize) -> u64 {
-        lock(&self.cache_epoch).get(&idx).copied().unwrap_or(0)
+    fn cache_ttl_ms(&self) -> u64 {
+        self.config.read_cache_ttl_s.saturating_mul(1000)
     }
 
-    /// Cache a read sent when the upstream's epoch was `epoch`, unless its cached
-    /// reads have been dropped since.
-    pub(super) fn cache_read(&self, key: (String, String), idx: usize, epoch: u64, result: &Value) {
+    /// The answer to the read `key`, if it can be given again.
+    pub(super) fn cached(&self, key: &CallKey) -> Option<Value> {
+        lock(&self.read_cache).get(key, self.uptime_ms(), self.cache_ttl_ms()).cloned()
+    }
+
+    /// To be asked before a read of upstream `idx` goes out, for `cache_read`.
+    pub(super) fn read_began(&self, idx: usize) -> u64 {
+        lock(&self.read_cache).began(idx)
+    }
+
+    /// Keep the answer to a read that `began` when it says.
+    pub(super) fn cache_read(&self, key: CallKey, idx: usize, began: u64, result: &Value) {
         let mut cache = lock(&self.read_cache);
-        if self.cache_epoch(idx) != epoch {
-            return;
-        }
-        if cache.len() >= READ_CACHE_MAX_ENTRIES {
-            let ttl = std::time::Duration::from_secs(self.config.read_cache_ttl_s);
-            cache.retain(|_, (at, _)| at.elapsed() < ttl);
-        }
-        if cache.len() >= READ_CACHE_MAX_ENTRIES {
-            // still full: one out, one in
-            let oldest = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
-                cache.remove(&k);
-            }
-        }
-        cache.insert(key, (Instant::now(), result.clone()));
+        let now = self.uptime_ms();
+        cache.put(key, idx, began, now, self.cache_ttl_ms(), READ_CACHE_MAX_ENTRIES, result.clone());
     }
 
     /// Drop every cached read belonging to upstream `idx` (write-through
     /// coherence: a write through this proxy must not leave stale reads behind).
     pub(super) fn bust_upstream_cache(&self, idx: usize) {
-        let mut cache = lock(&self.read_cache);
-        *lock(&self.cache_epoch).entry(idx).or_default() += 1;
-        if cache.is_empty() {
-            return;
-        }
-        // O(cache entries) via the existing id index — no per-write set build.
-        let cat = self.cat();
-        let (by_id, tools) = (&cat.by_id, &cat.tools);
-        cache.retain(|(id, _), _| by_id.get(id).is_none_or(|&i| tools[i].upstream_idx != idx));
+        lock(&self.read_cache).wrote(idx);
     }
 
     /// May this tool's results be served from the read cache? Overlay
