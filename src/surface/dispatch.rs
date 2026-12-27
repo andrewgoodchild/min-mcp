@@ -8,7 +8,6 @@ use crate::gate_core::{clear, Cleared, Verdict, Visible};
 
 use crate::backend::Reach;
 
-/// A call refused before anything was sent upstream.
 /// Stands for every tool a caller can't call, in rate limits. One name for them
 /// all: the ids are the caller's own words, and a bucket for each would let it
 /// fill the table, or start a new limit with every guess.
@@ -27,6 +26,7 @@ fn rate_limited_result(what: &str, retry_in_s: u64) -> Value {
     )
 }
 
+/// A call refused before anything was sent upstream.
 fn not_sent(result: Value) -> Result<(Value, Reach)> {
     Ok((result, Reach::NotSent))
 }
@@ -56,8 +56,9 @@ impl Surface {
         arguments: Value,
         fields: &[String],
         meta: Option<&Map<String, Value>>,
+        ask: Option<&Ask>,
     ) -> Result<Value> {
-        Ok(self.dispatch_reach(caller, tool_id, arguments, fields, meta).await?.0)
+        Ok(self.dispatch_reach(caller, tool_id, arguments, fields, meta, ask).await?.0)
     }
 
     /// [`Self::dispatch`], plus whether the call reached the upstream — set
@@ -70,6 +71,7 @@ impl Surface {
         arguments: Value,
         fields: &[String],
         meta: Option<&Map<String, Value>>,
+        ask: Option<&Ask>,
     ) -> Result<(Value, Reach)> {
         let started = Instant::now();
         // One catalog for the whole call: the definition, its schema, headers
@@ -247,7 +249,7 @@ impl Surface {
                 // far more than the upstream work it exists to bound.
                 let called = {
                     let _slot = self.upstream_slot().await;
-                    let (permit, sending) = match self.before_send(caller, &cleared, &call_args, args_mac.as_deref()) {
+                    let (permit, sending) = match self.before_send(caller, &cleared, &call_args, args_mac.as_deref(), ask) {
                         Ok(s) => s,
                         Err(refusal) => {
                             if was_probe {
@@ -257,7 +259,7 @@ impl Surface {
                         }
                     };
                     let called = self.upstreams[idx].call_tool(permit, call_args, &extra_headers, meta, deadline).await;
-                    self.sent(sending, called.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
+                    self.sent(sending, &called);
                     called
                 };
                 if called.is_err() {
@@ -641,10 +643,10 @@ impl Surface {
             // pagination and surfaces on the merged (partial) result instead.
             let paged = {
                 let _slot = self.upstream_slot().await;
-                match self.before_send(caller, cleared, &args, args_mac) {
+                match self.before_send(caller, cleared, &args, args_mac, None) {
                     Ok((permit, sending)) => {
                         let r = self.upstreams[idx].call_tool(permit, args.clone(), &headers, meta, deadline).await;
-                        self.sent(sending, r.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
+                        self.sent(sending, &r);
                         r.map(|(r, _)| r)
                     }
                     Err((refusal, _)) => Ok(refusal), // an error result: stops here, as any other

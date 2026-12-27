@@ -223,7 +223,7 @@ impl Surface {
         let (mut passed, mut failed) = (0usize, 0usize);
         let mut results = Vec::new();
         for (tool, check) in checks {
-            let outcome = match self.route_call(caller, &tool, check.arguments.clone(), &[], None).await {
+            let outcome = match self.route_call(caller, &tool, check.arguments.clone(), &[], None, None).await {
                 Ok(r) => eval_expect(&r, self.tool_from_spec(&tool), &check.expect),
                 Err(e) => (false, vec![format!("call errored: {e}")]),
             };

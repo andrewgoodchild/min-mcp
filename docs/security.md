@@ -24,7 +24,7 @@ what you turn on when it becomes infrastructure.
 | What can one client cost me? | `http.limits`, `max_concurrent_calls`, connection deadlines |
 | Are the tools themselves honest? | `poisoning_policy` — definitions checked at startup |
 | Can I trust the record afterwards? | `log_hmac_key` + `minmcp audit-verify` |
-| Can a timeout make an agent pay twice? | `lost_write_hold_s` — the same write isn't sent again while its outcome is unknown |
+| Can a timeout make an agent pay twice? | `lost_write_hold_s` — the same write isn't sent again while its outcome is unknown, unless with `lost_write_confirm` the user says so |
 | Can a tool call go out unlogged? | Not with `log_before_send` |
 | Are the dependencies clean? | `cargo audit` in CI, weekly and on every push |
 

@@ -30,7 +30,7 @@ noncomputable section
 namespace writes
 
 /-- [writes::same]: loop body 0:
-    Source: '../../src/write_core.rs', lines 32:4-39:1 -/
+    Source: '../../src/write_core.rs', lines 40:4-47:1 -/
 @[rust_loop_body]
 def same_loop.body
   (a : Array Std.U8 32#usize) (b : Array Std.U8 32#usize) (i : Std.Usize) :
@@ -47,7 +47,7 @@ def same_loop.body
   else ok (done true)
 
 /-- [writes::same]: loop 0:
-    Source: '../../src/write_core.rs', lines 32:4-39:1 -/
+    Source: '../../src/write_core.rs', lines 40:4-47:1 -/
 @[rust_loop]
 def same_loop
   (a : Array Std.U8 32#usize) (b : Array Std.U8 32#usize) (i : Std.Usize) :
@@ -58,14 +58,14 @@ def same_loop
     i
 
 /-- [writes::same]:
-    Source: '../../src/write_core.rs', lines 30:0-39:1 -/
+    Source: '../../src/write_core.rs', lines 38:0-47:1 -/
 @[reducible]
 def same
   (a : Array Std.U8 32#usize) (b : Array Std.U8 32#usize) : RustM Bool := do
   same_loop a b 0#usize
 
 /-- [writes::unexpired]: loop body 0:
-    Source: '../../src/write_core.rs', lines 45:4-50:5 -/
+    Source: '../../src/write_core.rs', lines 53:4-58:5 -/
 @[rust_loop_body]
 def unexpired_loop.body
   (held : Slice Sent) (now : Std.U64) (kept : alloc.vec.Vec Sent)
@@ -87,7 +87,7 @@ def unexpired_loop.body
   else ok (done kept)
 
 /-- [writes::unexpired]: loop 0:
-    Source: '../../src/write_core.rs', lines 45:4-50:5 -/
+    Source: '../../src/write_core.rs', lines 53:4-58:5 -/
 @[rust_loop]
 def unexpired_loop
   (held : Slice Sent) (now : Std.U64) (kept : alloc.vec.Vec Sent)
@@ -99,14 +99,14 @@ def unexpired_loop
     (kept, i)
 
 /-- [writes::unexpired]:
-    Source: '../../src/write_core.rs', lines 42:0-52:1 -/
+    Source: '../../src/write_core.rs', lines 50:0-60:1 -/
 def unexpired
   (held : Slice Sent) (now : Std.U64) : RustM (alloc.vec.Vec Sent) := do
   let kept ← alloc.vec.Vec.new Sent
   unexpired_loop held now kept 0#usize
 
 /-- [writes::without]: loop body 0:
-    Source: '../../src/write_core.rs', lines 58:4-63:5 -/
+    Source: '../../src/write_core.rs', lines 66:4-71:5 -/
 @[rust_loop_body]
 def without_loop.body
   (held : Slice Sent) (number : Std.U64) (kept : alloc.vec.Vec Sent)
@@ -128,7 +128,7 @@ def without_loop.body
   else ok (done kept)
 
 /-- [writes::without]: loop 0:
-    Source: '../../src/write_core.rs', lines 58:4-63:5 -/
+    Source: '../../src/write_core.rs', lines 66:4-71:5 -/
 @[rust_loop]
 def without_loop
   (held : Slice Sent) (number : Std.U64) (kept : alloc.vec.Vec Sent)
@@ -140,18 +140,18 @@ def without_loop
     (kept, i)
 
 /-- [writes::without]:
-    Source: '../../src/write_core.rs', lines 55:0-65:1 -/
+    Source: '../../src/write_core.rs', lines 63:0-73:1 -/
 def without
   (held : Slice Sent) (number : Std.U64) : RustM (alloc.vec.Vec Sent) := do
   let kept ← alloc.vec.Vec.new Sent
   without_loop held number kept 0#usize
 
 /-- [writes::find]: loop body 0:
-    Source: '../../src/write_core.rs', lines 70:4-77:1 -/
+    Source: '../../src/write_core.rs', lines 78:4-85:1 -/
 @[rust_loop_body]
 def find_loop.body
   (held : Slice Sent) (key : Array Std.U8 32#usize) (i : Std.Usize) :
-  RustM (ControlFlow Std.Usize (core.option.Option Std.U64))
+  RustM (ControlFlow Std.Usize (core.option.Option (Std.U64 × Std.U64)))
   := do
   let i1 ← core.slice.Slice.len held
   if i < i1
@@ -159,44 +159,79 @@ def find_loop.body
     let s ← Slice.index_usize held i
     let b ← same s.key key
     if b
-    then ok (done (core.option.Option.Some s.until))
+    then ok (done (core.option.Option.Some (s.until, s.number)))
     else let i2 ← i + 1#usize
          ok (cont i2)
   else ok (done core.option.Option.None)
 
 /-- [writes::find]: loop 0:
-    Source: '../../src/write_core.rs', lines 70:4-77:1 -/
+    Source: '../../src/write_core.rs', lines 78:4-85:1 -/
 @[rust_loop]
 def find_loop
   (held : Slice Sent) (key : Array Std.U8 32#usize) (i : Std.Usize) :
-  RustM (core.option.Option Std.U64)
+  RustM (core.option.Option (Std.U64 × Std.U64))
   := do
   loop
     (fun i1 => find_loop.body held key i1)
     i
 
 /-- [writes::find]:
-    Source: '../../src/write_core.rs', lines 68:0-77:1 -/
+    Source: '../../src/write_core.rs', lines 76:0-85:1 -/
 @[reducible]
 def find
   (held : Slice Sent) (key : Array Std.U8 32#usize) :
-  RustM (core.option.Option Std.U64)
+  RustM (core.option.Option (Std.U64 × Std.U64))
   := do
   find_loop held key 0#usize
 
 /-- [writes::{writes::Writes}::new]:
-    Source: '../../src/write_core.rs', lines 80:4-82:5
+    Source: '../../src/write_core.rs', lines 88:4-90:5
     Visibility: public -/
 def Writes.new : RustM Writes := do
   let v ← alloc.vec.Vec.new Sent
   ok { held := v, next := 0#u64 }
 
+/-- [writes::{writes::Writes}::send]:
+    Source: '../../src/write_core.rs', lines 120:4-131:5 -/
+def Writes.send
+  (self : Writes) (key : Array Std.U8 32#usize)
+  («repeat» : core.option.Option Std.U64) (now : Std.U64) (hold : Std.U64)
+  (room : Std.Usize) :
+  RustM (Answer × Writes)
+  := do
+  let i ← alloc.vec.Vec.len self.held
+  if i >= room
+  then ok (Answer.Full, self)
+  else
+    if self.next = core.num.U64.MAX
+    then ok (Answer.Full, self)
+    else
+      let i1 ← core.num.U64.MAX - now
+      if hold > i1
+      then ok (Answer.Full, self)
+      else
+        let v ←
+          match «repeat» with
+          | core.option.Option.None => ok self.held
+          | core.option.Option.Some n =>
+            do
+            let s ←
+              alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.held
+            without s n
+        let i2 ← now + hold
+        let v1 ←
+          alloc.vec.Vec.push v ({ key, number := self.next, «until» := i2 } :
+            Sent)
+        let i3 ← self.next + 1#u64
+        ok (Answer.Send self.next, { held := v1, next := i3 })
+
 /-- [writes::{writes::Writes}::begin]:
-    Source: '../../src/write_core.rs', lines 86:4-98:5
+    Source: '../../src/write_core.rs', lines 95:4-117:5
     Visibility: public -/
 def Writes.begin
-  (self : Writes) (key : Array Std.U8 32#usize) (now : Std.U64)
-  (hold : Std.U64) (room : Std.Usize) :
+  (self : Writes) (key : Array Std.U8 32#usize)
+  («repeat» : core.option.Option Std.U64) (now : Std.U64) (hold : Std.U64)
+  (room : Std.Usize) :
   RustM (Answer × Writes)
   := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.held
@@ -205,28 +240,22 @@ def Writes.begin
   let o ← find s1 key
   match o with
   | core.option.Option.None =>
-    let i ← alloc.vec.Vec.len v
-    if i >= room
-    then ok (Answer.Full, { self with held := v })
-    else
-      if self.next = core.num.U64.MAX
-      then ok (Answer.Full, { self with held := v })
-      else
-        let i1 ← core.num.U64.MAX - now
-        if hold > i1
-        then ok (Answer.Full, { self with held := v })
-        else
-          let i2 ← now + hold
-          let v1 ←
-            alloc.vec.Vec.push v ({ key, number := self.next, «until» := i2 }
-              : Sent)
-          let i3 ← self.next + 1#u64
-          ok (Answer.Send self.next, { held := v1, next := i3 })
-  | core.option.Option.Some «until» =>
-    ok (Answer.Held «until», { self with held := v })
+    let b ← core.option.Option.is_some «repeat»
+    if b
+    then ok (Answer.Gone, { self with held := v })
+    else Writes.send { self with held := v } key «repeat» now hold room
+  | core.option.Option.Some p =>
+    let («until», number) := p
+    let meant ←
+      match «repeat» with
+      | core.option.Option.None => ok false
+      | core.option.Option.Some n => ok (n = number)
+    if meant
+    then Writes.send { self with held := v } key «repeat» now hold room
+    else ok (Answer.Held «until» number, { self with held := v })
 
 /-- [writes::{writes::Writes}::settle]:
-    Source: '../../src/write_core.rs', lines 101:4-103:5
+    Source: '../../src/write_core.rs', lines 134:4-136:5
     Visibility: public -/
 def Writes.settle (self : Writes) (number : Std.U64) : RustM Writes := do
   let s ← alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref self.held

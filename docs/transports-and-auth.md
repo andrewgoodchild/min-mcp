@@ -529,6 +529,38 @@ call that was cut off. It doesn't wait for the disk to survive a power cut.
 
 The code that decides what is held is [formally proved](../proofs/README.md).
 
+#### Asking first (`lost_write_confirm`)
+
+A held write is refused until its hold ends. With this on, min-mcp asks the person at the client
+instead, if the client supports MCP elicitation:
+
+```yaml
+lost_write_hold_s: 3600
+lost_write_confirm: true
+```
+
+> Send this again? api.pay was already called with the same arguments 40 seconds ago and no
+> clear answer came back, so it may have gone through. If it did, sending it again does it twice.
+>
+> Arguments: {"body":{"amount":5}}
+
+- **Yes** sends it once more. The repeat is held in turn: if its answer is lost as well, there is
+  a new question. If it comes back with an error, the first write is still in doubt and stays held.
+- **No** sends nothing, and nobody is asked about that write again until its hold ends, however
+  often the agent tries. Closing the question sends nothing either, but it may be asked again.
+- **A yes is good for one repeat** of that one write, by the caller who was asked, within ten
+  minutes. If the write is no longer in doubt by then, such as after another repeat of it went
+  through, nothing is sent.
+
+Nobody is asked while the first call is still running, or about a step of a composite, where the
+answer would run the composite again from the start. Those are refused as before, and so is every
+held write if the client can't ask. The repeat goes through scopes, rate limits and the authorizer
+like any call. Answers are in the audit log as `write_confirm`.
+
+**min-mcp can't tell who answered.** It sees what the client sends back. A client that answers
+for its user, or an agent that drives the protocol itself, can say yes. Leave this off if a
+repeat must never happen without a person.
+
 ### Tamper evidence (`log_hmac_key`)
 
 The audit log says who called what. On its own it is a text file: anyone who can
