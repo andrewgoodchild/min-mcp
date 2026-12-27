@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::backend::Reach;
+use crate::gate_core::{permit, Cleared, Permit};
 use crate::write_core::Answer;
 
 /// How many writes with an unknown outcome are remembered. Past it further
@@ -34,17 +35,19 @@ impl Surface {
     ///
     /// `t.read_only` and not an overlay's `cacheable: true`: a write must not be
     /// repeated on the strength of a caching option.
-    pub(super) fn before_send(
+    pub(super) fn before_send<'a>(
         &self,
         caller: &Caller,
-        t: &ToolDef,
+        cleared: &'a Cleared<Arc<ToolDef>>,
         args: &Value,
         args_mac: Option<&str>,
-    ) -> Result<Sending, Value> {
+    ) -> Result<(Permit<&'a Arc<ToolDef>>, Sending), Value> {
+        let t = cleared.tool();
         let tool_id = t.id();
+        let read_only = t.read_only == Some(true);
         let hold_ms = self.config.lost_write_hold_s.saturating_mul(1000);
         let mut number = None;
-        if hold_ms > 0 && t.read_only != Some(true) {
+        if hold_ms > 0 && !read_only {
             let key = write_key(tool_id, args);
             let (answer, now) = {
                 let mut writes = lock(&self.writes);
@@ -78,23 +81,28 @@ impl Surface {
                 }
             };
         }
+        let mut logged = false;
         if self.config.log_before_send {
             let mut fields = json!({"tool_id": tool_id, "upstream": self.upstreams[t.upstream_idx].name()});
             if let Some(mac) = args_mac {
                 fields["args_mac"] = json!(mac);
             }
-            if !self.log_line(caller, "send", fields) {
-                self.sent(Sending(number), Reach::NotSent);
-                return Err(text_result(
+            logged = self.log_line(caller, "send", fields);
+        }
+        let sending = Sending(number);
+        match permit(&self.gate(), cleared.page(), read_only, number.is_some(), logged) {
+            Some(p) => Ok((p, sending)),
+            None => {
+                self.sent(sending, Reach::NotSent);
+                Err(text_result(
                     format!(
                         "AUDIT_UNAVAILABLE: the audit log could not be written, so {tool_id} was not called. \
                          Nothing was sent. Report this; retrying helps only once the log can be written again."
                     ),
                     true,
-                ));
+                ))
             }
         }
-        Ok(Sending(number))
     }
 
     /// The call is over, or never went out.

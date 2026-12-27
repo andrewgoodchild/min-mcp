@@ -1,0 +1,22 @@
+name = "gate"
+version = "0.1.0"
+defaultTargets = ["Gate"]
+packagesDir = "../../../.tools/packages"
+
+[[lean_lib]]
+name = "Gate"
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/pereq-dev/aeneas"
+rev = "build-cfd79c8"
+subDir = "backends/lean"
+
+[[require]]
+name = "hax"
+git = "https://github.com/cryspen/hax-lean"
+rev = "v0.3.46"
+
+[[require]]
+name = "common"
+path = "../../../common"

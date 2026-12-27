@@ -12,6 +12,7 @@ mod caller;
 mod config;
 mod crypto;
 mod exec;
+mod gate_core;
 mod http_upstream;
 mod index;
 mod jq;
