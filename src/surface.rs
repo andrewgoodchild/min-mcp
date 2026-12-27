@@ -287,6 +287,17 @@ impl Surface {
         if !strong.is_empty() {
             anyhow::bail!("{} strong overlay binding(s) broken (fail-closed):\n{}", strong.len(), fmt(&strong));
         }
+        for w in &self.config.workflows {
+            for s in w.steps.iter().filter(|s| s.retries > 0) {
+                let read_only = cat.def(&s.tool).and_then(|t| t.read_only);
+                if read_only != Some(true) {
+                    crate::log_warn!(
+                        "workflow {:?}, step {:?}: {} isn't marked read-only by its upstream, so its `retries` won't be used",
+                        w.id, s.id, s.tool
+                    );
+                }
+            }
+        }
         // Tool poisoning: a description written to steer the MODEL rather than
         // inform a reader. The linter reports these; this is where the server
         // decides whether to serve them. Cheap enough to run every start —

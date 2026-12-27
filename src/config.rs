@@ -332,7 +332,14 @@ pub struct Step {
     /// the response body (e.g. {id: "id"} keeps `body.id`).
     #[serde(default)]
     pub output: HashMap<String, String>,
+    /// How often to call it again when no answer came. Only for a tool its
+    /// upstream marks read-only: a write is never sent again.
+    #[serde(default)]
+    pub retries: u32,
 }
+
+/// The most `retries` a step may ask for.
+const STEP_RETRIES_MAX: u32 = 5;
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -1411,6 +1418,9 @@ impl Config {
             if !seen.insert(w.id.as_str()) {
                 anyhow::bail!("duplicate workflow id {:?}: only one would be callable. Rename one.", w.id);
             }
+            if let Some(s) = w.steps.iter().find(|s| s.retries > STEP_RETRIES_MAX) {
+                anyhow::bail!("workflow {:?}, step {:?}: retries is at most {STEP_RETRIES_MAX}.", w.id, s.id);
+            }
         }
         Ok(())
     }
@@ -1582,6 +1592,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{wfs:#}").contains("duplicate workflow"), "{wfs:#}");
+        let retries = Config::from_yaml(
+            "upstreams: []\nworkflows:\n  - id: w\n    steps: [{id: a, tool: u.a, retries: 6}]\n",
+        )
+        .unwrap_err();
+        assert!(format!("{retries:#}").contains("at most 5"), "{retries:#}");
     }
 
     #[test]

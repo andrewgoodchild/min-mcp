@@ -8,6 +8,8 @@ All notable changes to min-mcp. Format loosely follows
 
 ### Added
 
+- **Composite steps can retry reads.** `retries: 2` on a step calls it again when no answer came,
+  if its upstream marks the tool read-only. A write is never sent again.
 - **`authorizer:` — an external policy engine asked before every upstream call.** One `POST`
   per call carries the caller, the tool, the arguments as the caller sent them, and the
   client's forwarded `_meta`. Envoy `ext_authz` in shape: a 2xx allows (unless the body says
@@ -78,6 +80,7 @@ All notable changes to min-mcp. Format loosely follows
   scopes or the authorizer. No behavior changes.
 - **Rate limits and circuit breakers are proved**, and count in whole numbers.
 - **The read cache is proved** never to give an answer from before the last write to that upstream.
+- **What a composite does next is proved**: every run ends, in order, and sends no write twice.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the

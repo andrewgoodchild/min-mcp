@@ -235,7 +235,7 @@ impl Surface {
                             if was_probe {
                                 lock(&self.breakers).entry(tool_id.to_string()).or_default().abandon_probe();
                             }
-                            return not_sent(refusal);
+                            return Ok(refusal);
                         }
                     };
                     let called = self.upstreams[idx].call_tool(permit, call_args, &extra_headers, meta, deadline).await;
@@ -595,7 +595,7 @@ impl Surface {
                         self.sent(sending, r.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
                         r.map(|(r, _)| r)
                     }
-                    Err(refusal) => Ok(refusal), // an error result: stops here, as any other
+                    Err((refusal, _)) => Ok(refusal), // an error result: stops here, as any other
                 }
             };
             let next = match paged {

@@ -84,10 +84,6 @@ theorem same_exact (a b : Key) : ∃ r, same a b = ok r ∧ (r = true ↔ a = b)
     | true => rfl
     | false => obtain ⟨k, _, hne⟩ := hiff.1 rfl; exact absurd (by rw [h]) hne
 
-/-- What comes after a step that went well. -/
-theorem step {A B : Type} {m : RustM A} {a : A} {f : A → RustM B} (h : m = ok a) : (do let x ← m; f x) = f a := by
-  rw [h]; simp only [Std.bind_ok]
-
 theorem fresh_exact (at_ now ttl : U64) :
     ∃ r, fresh at_ now ttl = ok r ∧ (r = true ↔ now.val < at_.val ∨ now.val - at_.val < ttl.val) := by
   unfold fresh
@@ -161,8 +157,6 @@ theorem loop_drain {A R : Type} {p : A → Bool} {fin : alloc.vec.Vec A → allo
       obtain ⟨r, w, hr, hrv⟩ := ih v' o hv' (by rw [hov, List.length_append, List.length_singleton]; omega)
       exact ⟨r, w, by rw [loop_cont hb]; exact hr, by rw [hrv, hov, List.filter_cons, hp]; simp⟩
 
-theorem vec_len_le {A : Type} (v : alloc.vec.Vec A) : (Slice.val v).length ≤ Usize.max := Slice.property v
-
 theorem reversed_exact (v : alloc.vec.Vec (Entry T)) : ∃ r, reversed v = ok r ∧ Slice.val r = (Slice.val v).reverse := by
   obtain ⟨out, ho, hov⟩ := new_nil (T := Entry T)
   obtain ⟨r, w, hr, hrv⟩ := loop_drain (p := fun _ => true) (fin := fun o _ => o) (body := fun (a, b) => reversed_loop.body a b)
@@ -222,23 +216,6 @@ theorem good_exact (v : alloc.vec.Vec (Entry T)) (key : Key) (now ttl : U64) :
   intro e he e'
   have := (hgi e).2 e'
   simp [this] at he
-
-theorem index_exact {A : Type} {v : alloc.vec.Vec A} {i : Usize} (h : i.val < (Slice.val v).length) :
-    alloc.vec.Vec.Insts.CoreOpsIndexIndex.index (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT A) v i
-      = ok (Slice.val v)[i.val] := by
-  obtain ⟨s, hs, hsv⟩ := deref_exact v
-  have h' : i.val < s.val.length := by rw [hsv]; exact h
-  unfold alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-  rw [hs]; simp only [Std.bind_ok]
-  have e : core.Slice.Insts.CoreOpsIndexIndex.index (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT A) s i
-      = ok s.val[i.val] := by
-    simp only [core.Slice.Insts.CoreOpsIndexIndex.index, core.Usize.Insts.CoreSliceIndexSliceIndexSliceT.get,
-      rust_primitives.slice.slice_length, rust_primitives.slice.slice_index, Std.bind_ok, lt_len]
-    rw [ite_eq_left h', index_total h']
-    exact step (f := fun o => match o with
-      | core.option.Option.Some r => ok r
-      | core.option.Option.None => core.panicking.internal.panic A) (step (f := fun t => ok (core.option.Option.Some t)) rfl)
-  rw [e]; simp only [hsv]
 
 theorem index_mut_exact {v : alloc.vec.Vec U64} {i : Usize} (h : i.val < (Slice.val v).length) :
     ∃ back, alloc.vec.Vec.Insts.CoreOpsIndexIndexMut.index_mut (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT U64) v i

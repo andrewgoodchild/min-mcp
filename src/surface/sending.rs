@@ -27,13 +27,16 @@ pub(super) fn call_key(tool_id: &str, args: &Value) -> CallKey {
 /// a client hangs up, a write stays held: nobody knows what came of it.
 pub(super) struct Sending(Option<u64>);
 
+type ToSend<'a> = (Permit<&'a Arc<ToolDef>>, Sending);
+
 impl Surface {
     pub(super) fn uptime_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// To be asked right before every call to an upstream, with nothing awaited
-    /// in between. `Err` is the result to return instead of sending.
+    /// in between. `Err` is the result to return instead of sending, and what is
+    /// known of the write: a held one may have been done by the call before it.
     ///
     /// `t.read_only` and not an overlay's `cacheable: true`: a write must not be
     /// repeated on the strength of a caching option.
@@ -43,7 +46,7 @@ impl Surface {
         cleared: &'a Cleared<Arc<ToolDef>>,
         args: &Value,
         args_mac: Option<&str>,
-    ) -> Result<(Permit<&'a Arc<ToolDef>>, Sending), Value> {
+    ) -> Result<ToSend<'a>, (Value, Reach)> {
         let t = cleared.tool();
         let tool_id = t.id();
         let read_only = t.read_only == Some(true);
@@ -61,7 +64,7 @@ impl Surface {
                 Answer::Held(until) => {
                     let s = until.saturating_sub(now).div_ceil(1000);
                     self.log_event(caller, "write_held", json!({"tool_id": tool_id, "held_for_s": s}));
-                    return Err(text_result(
+                    return Err((text_result(
                         format!(
                             "WRITE_IN_DOUBT: this same call to {tool_id} was already sent, and what came of it is not \
                              known: it is still running, or its answer was lost. It may have taken effect, so it was \
@@ -69,17 +72,17 @@ impl Surface {
                              another ~{s}s; one with other arguments is not."
                         ),
                         true,
-                    ));
+                    ), Reach::NoAnswer));
                 }
                 Answer::Full => {
                     self.log_event(caller, "write_held", json!({"tool_id": tool_id, "full": true}));
-                    return Err(text_result(
+                    return Err((text_result(
                         format!(
                             "WRITES_IN_DOUBT: too many earlier writes have an unknown outcome to keep track of another, \
                              so {tool_id} was not called. Reads still work. Report this."
                         ),
                         true,
-                    ));
+                    ), Reach::NotSent));
                 }
             };
         }
@@ -96,13 +99,13 @@ impl Surface {
             Some(p) => Ok((p, sending)),
             None => {
                 self.sent(sending, Reach::NotSent);
-                Err(text_result(
+                Err((text_result(
                     format!(
                         "AUDIT_UNAVAILABLE: the audit log could not be written, so {tool_id} was not called. \
                          Nothing was sent. Report this; retrying helps only once the log can be written again."
                     ),
                     true,
-                ))
+                ), Reach::NotSent))
             }
         }
     }
