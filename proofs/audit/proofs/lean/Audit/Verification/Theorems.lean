@@ -343,6 +343,16 @@ theorem passing_log_is_true (hx : Hex I) {log : Log} {disk : Bytes} {bodies : Li
   have := passing_log_was_not_altered hx hp hfile hu
   exact ⟨this, hb ▸ this.map _⟩
 
+/-- **What was logged is in the file.** Once `saved` says yes, the file holds every line
+that was recorded, whole, and nothing is owed to it. This is what a call waits for under
+`log_before_send`. -/
+theorem saved_means_in_the_file (hx : Hex I) {log : Log} {file : Bytes} {bodies : List Bytes}
+    (h : History I key log file bodies) (hs : Log.saved log = ok true) :
+    ∃ lines, Passes I key lines log.tip ∧ file = asText lines ∧ lines.map (bodyOf ·.val) = bodies := by
+  obtain ⟨lines, hp, hf, hb, -⟩ := untouched_log_passes hx h
+  have he : Slice.val log.pending = [] := saved_ok hs
+  exact ⟨lines, hp, by rw [← hf, he, List.append_nil], hb⟩
+
 /-- A body that is refused leaves no trace. -/
 theorem refused_changes_nothing {log log' : Log} {body : Slice U8}
     (h : Log.add I log key body = ok (false, log')) : log' = log := (add_ok h).1 rfl

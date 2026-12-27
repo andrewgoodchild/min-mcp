@@ -35,7 +35,9 @@ pub enum Backend {
 pub(crate) enum Reach {
     /// Refused locally; nothing was sent.
     NotSent,
-    /// Sent with no answer (timeout, transport failure): it may have committed.
+    /// Sent, and nobody can say what came of it: no answer (timeout, transport
+    /// failure), or a 5xx, which a gateway also sends when it gave up waiting.
+    /// It may have committed.
     NoAnswer,
     /// The upstream answered, success or error.
     Answered,
@@ -71,21 +73,11 @@ impl Backend {
     /// them (their transport isn't a per-call REST request). `meta` is the
     /// mirror image: the client's request `_meta`, forwarded on an MCP
     /// upstream's `tools/call` and meaningless to a spec, which has no `_meta`.
+    ///
+    /// Also whether the call reached the upstream. An MCP upstream that returns
+    /// a result answered; its transport failures are the `Err`. A spec upstream
+    /// folds its own into the envelope, so it says.
     pub async fn call_tool(
-        &self,
-        name: &str,
-        args: Value,
-        extra_headers: &[(String, SecretString)],
-        meta: Option<&Map<String, Value>>,
-        deadline: Option<std::time::Duration>,
-    ) -> Result<Value> {
-        Ok(self.call_tool_reach(name, args, extra_headers, meta, deadline).await?.0)
-    }
-
-    /// [`Self::call_tool`], plus whether the call reached the upstream. An MCP
-    /// upstream that returns a result answered; its transport failures are the
-    /// `Err`. A spec upstream folds its own into the envelope, so it says.
-    pub async fn call_tool_reach(
         &self,
         name: &str,
         args: Value,
@@ -280,7 +272,10 @@ impl SpecBackend {
         // An envelope with no `status` never got an HTTP answer: a timeout or
         // transport error (or a request exec refused to build — counted as
         // NoAnswer too, which only errs toward "check before re-running").
-        let reach = if out.get("status").is_some() { Reach::Answered } else { Reach::NoAnswer };
+        let reach = match out.get("status").and_then(Value::as_u64) {
+            Some(s) if s < 500 => Reach::Answered,
+            _ => Reach::NoAnswer,
+        };
         let r = json!({
             "content": [{"type": "text", "text": serde_json::to_string(&out).unwrap_or_default()}],
             "isError": is_error,

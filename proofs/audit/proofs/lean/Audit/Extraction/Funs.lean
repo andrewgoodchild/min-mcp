@@ -308,8 +308,14 @@ def Log.add
             0#usize
         ok (b1, { tip := t, pending := v })
 
+/-- [audit::{audit::Log}::saved]:
+    Source: '../../src/audit_core.rs', lines 143:4-145:5
+    Visibility: public -/
+def Log.saved (self : Log) : RustM Bool := do
+  alloc.vec.Vec.is_empty self.pending
+
 /-- [audit::{audit::Log}::wrote]:
-    Source: '../../src/audit_core.rs', lines 143:4-149:5
+    Source: '../../src/audit_core.rs', lines 148:4-154:5
     Visibility: public -/
 def Log.wrote (self : Log) (n : Std.Usize) : RustM Log := do
   let rest ← alloc.vec.Vec.new Std.U8

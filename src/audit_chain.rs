@@ -109,7 +109,8 @@ impl Chain {
         Ok(())
     }
 
-    /// Sign `line`, and write it and whatever is still owed from before.
+    /// Sign `line`, and write it and whatever is still owed from before. `Ok`
+    /// means the sink has all of it.
     ///
     /// On an error the line is kept, and goes out ahead of the next one: a line
     /// skipped would leave a gap that reads as tampering ever after.
@@ -125,7 +126,11 @@ impl Chain {
             self.lost = 0;
         }
         self.add(line)?;
-        self.flush(sink)
+        self.flush(sink)?;
+        match self.log.saved() {
+            true => Ok(()),
+            false => Err(ErrorKind::WriteZero.into()),
+        }
     }
 
     fn add(&mut self, mut line: Value) -> std::io::Result<()> {

@@ -34,6 +34,7 @@ mod tls;
 // still frame JSON-RPC by hand; only the *server* side moved to rmcp.
 mod surface;
 mod upstream;
+mod write_core;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

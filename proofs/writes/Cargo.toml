@@ -1,0 +1,11 @@
+# The held writes on their own, for the prover. Not published, and not built by min-mcp.
+[package]
+name = "writes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/write_core.rs"
+
+[workspace]

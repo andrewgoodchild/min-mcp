@@ -55,6 +55,7 @@ mod ratelimit;
 mod resources;
 pub use resources::UnknownResource;
 mod results;
+mod sending;
 mod shadow;
 mod workflow;
 #[cfg(test)]
@@ -123,6 +124,10 @@ pub struct Surface {
     resource_origin: Mutex<HashMap<String, Vec<usize>>>,
     /// tool_id -> circuit-breaker state, for tools whose overlay sets `breaker:`.
     breakers: Mutex<HashMap<String, breaker::BreakerState>>,
+    /// Writes that may not be sent again yet (`lost_write_hold_s`).
+    writes: Mutex<crate::write_core::Writes>,
+    /// What the times in `writes` count from.
+    started: Instant,
     /// Token buckets for `rate_limits` and overlay `rate_limit`.
     limits: ratelimit::Buckets,
     /// The external authorizer (`authorizer:`), asked before every upstream
@@ -255,6 +260,8 @@ impl Surface {
             cache_epoch: Mutex::new(HashMap::new()),
             resource_origin: Mutex::new(HashMap::new()),
             breakers: Mutex::new(HashMap::new()),
+            writes: Mutex::new(crate::write_core::Writes::new()),
+            started: Instant::now(),
             limits: ratelimit::Buckets::default(),
             authorizer,
             upstream_slots: (config_max_concurrent > 0)
@@ -330,11 +337,17 @@ impl Surface {
         }
     }
 
-    /// Append one NDJSON audit event (best-effort; logging never fails a
-    /// request). Every line carries who acted (`caller`: the subject, or
-    /// `anonymous`), the event kind, and the event's own fields.
+    /// Append one NDJSON audit event, best-effort: a request doesn't fail for it.
     fn log_event(&self, caller: &Caller, event: &str, fields: Value) {
-        let Some(sink) = &self.log else { return };
+        self.log_line(caller, event, fields);
+    }
+
+    /// Append one NDJSON audit line. Every line carries who acted (`caller`: the
+    /// subject, or `anonymous`), the event kind, and the event's own fields.
+    /// True once the sink has the whole line, and every one before it if the
+    /// log is signed.
+    fn log_line(&self, caller: &Caller, event: &str, fields: Value) -> bool {
+        let Some(sink) = &self.log else { return false };
         // Held until the line is written: a line's place in the chain has to be
         // its place in the file, or verification reads the swap as tampering.
         let mut chain = self.log_chain.as_ref().map(lock);
@@ -349,10 +362,10 @@ impl Surface {
                 AuditSink::File(f) => chain.write(line, &mut *lock(f)),
                 AuditSink::Stderr => chain.write(line, &mut std::io::stderr().lock()),
             };
-            if let Err(e) = written {
+            if let Err(e) = &written {
                 crate::log_error!("audit line not written ({event}): {e}. Kept, to go ahead of the next one");
             }
-            return;
+            return written.is_ok();
         }
         // One write per line, so nothing sharing the sink lands inside it.
         use std::io::Write;
@@ -361,9 +374,10 @@ impl Surface {
             AuditSink::File(f) => lock(f).write_all(line.as_bytes()),
             AuditSink::Stderr => std::io::stderr().lock().write_all(line.as_bytes()),
         };
-        if let Err(e) = written {
+        if let Err(e) = &written {
             crate::log_error!("audit line lost ({event}): {e}");
         }
+        written.is_ok()
     }
 
     /// Visibility as enforced. Under `scopes.report_only` everything is

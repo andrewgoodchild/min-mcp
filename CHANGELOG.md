@@ -20,6 +20,10 @@ All notable changes to min-mcp. Format loosely follows
   gate, not the policy engine: argument-level rules stay in OPA, Cedar, a warrant verifier,
   or a service of your own.
 
+- **`lost_write_hold_s`**: a write that timed out, was cut off or got a 5xx is not sent again for
+  this long, whatever the agent does. Overlapping identical writes are caught too. Off by default.
+- **`log_before_send`**: every tool call to an upstream has a `send` line in the audit log before it goes out,
+  or it doesn't go out. Off by default.
 - **`minmcp call --json`** prints the whole MCP result as one object.
 - **JWKS keys beyond RS256**: RS384, RS512, PS256/384/512, and ES256/ES384 for elliptic-curve
   keys. The published key decides what it may verify, never the token.
@@ -32,6 +36,9 @@ All notable changes to min-mcp. Format loosely follows
 
 ### Changed
 
+- **A 5xx no longer counts as a definite answer in a failed composite.** The step's `outcome` is
+  now `unknown`, and the report says to check before running it again. A gateway sends a 502 or 504
+  for a write that went through, and the report used to call a re-run safe.
 - **`minmcp call` exits 1 when the tool reports an error**, a failed composite included. It
   exited 0, so a script could not tell. The result is still printed on stdout.
 - **`schema_sha` now follows a spec's `$ref`s.** A change inside a shared schema was invisible
@@ -64,6 +71,8 @@ All notable changes to min-mcp. Format loosely follows
   can't be forged. See `proofs/README.md` for the rest of what is assumed.
 - **Scope rules are proved too**: a tool is let through exactly when a rule grants it to a scope
   the caller holds, for any rules and scopes. No behavior changes.
+- **So is what `lost_write_hold_s` promises**: the same write is never sent twice unless the
+  outcome of the first became known or its hold ended.
 - **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
   the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
   because a JSON parser keeps the last, while a person, `grep` or another parser reads the

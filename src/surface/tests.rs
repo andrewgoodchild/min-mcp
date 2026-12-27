@@ -40,6 +40,8 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         cache_epoch: Mutex::new(std::collections::HashMap::new()),
         resource_origin: Mutex::new(std::collections::HashMap::new()),
         breakers: Mutex::new(std::collections::HashMap::new()),
+        writes: Mutex::new(crate::write_core::Writes::new()),
+        started: Instant::now(),
         limits: super::ratelimit::Buckets::default(),
         authorizer: None,
         upstream_slots: None,
@@ -2306,4 +2308,163 @@ async fn a_uri_two_upstreams_list_is_read_from_the_one_the_caller_can_see() {
         assert_eq!(r["contents"][0]["text"], who);
     }
     assert!(s.read_resource(&anon(), "doc://x").await.is_err());
+}
+
+// --- lost writes and logging before sending ---------------------------------
+
+/// A REST API with one write, `api.pay`, and one read, `api.look`.
+async fn pay_surface(
+    name: &str,
+    reply: impl Fn(usize, &crate::testserver::Received) -> crate::testserver::Reply + Send + Sync + 'static,
+    top: &str,
+) -> (crate::testserver::TestServer, Surface) {
+    let srv = crate::testserver::spawn(reply).await;
+    let spec = std::env::temp_dir().join(format!("minmcp_pay_{name}_{}.json", std::process::id()));
+    let amount = json!({"content": {"application/json": {"schema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}}});
+    let doc = json!({"openapi": "3.0.0", "info": {"title": "p", "version": "1"}, "paths": {
+        "/pay": {
+            "post": {"operationId": "pay", "summary": "Pay.", "requestBody": amount, "responses": {}},
+            "get": {"operationId": "look", "summary": "Look.", "responses": {}}
+        }
+    }});
+    std::fs::write(&spec, doc.to_string()).unwrap();
+    let yaml = format!("upstreams:\n  - {{name: api, spec: {:?}, base_url: \"{}\"}}\n{top}", spec, srv.url().trim_end_matches('/'));
+    let s = Surface::build(Config::from_yaml(&yaml).unwrap(), Secrets::env_only()).await.unwrap();
+    let _ = std::fs::remove_file(&spec);
+    (srv, s)
+}
+
+async fn pay(s: &Surface, amount: u64) -> String {
+    let r = s.dispatch(&anon(), "api.pay", json!({"body": {"amount": amount}}), &[], None).await.unwrap();
+    result_text(&r).to_string()
+}
+
+const HOLD: &str = "lost_write_hold_s: 3600\n";
+
+#[tokio::test]
+async fn a_write_whose_answer_was_lost_is_not_sent_again() {
+    use crate::testserver::Reply;
+    let top = format!("{HOLD}overlays:\n  - {{tool: api.pay, timeout_s: 1}}\n");
+    let (srv, s) = pay_surface("lost", |n, _| if n == 1 { Reply::json("{}").after(3000) } else { Reply::json("{}") }, &top).await;
+    assert!(pay(&s, 5).await.contains("TIMEOUT"));
+    let again = pay(&s, 5).await;
+    assert!(again.starts_with("WRITE_IN_DOUBT"), "{again}");
+    assert_eq!(srv.hits(), 1, "the repeat never left");
+    assert!(!pay(&s, 6).await.contains("DOUBT"), "another write is not held up");
+    s.dispatch(&anon(), "api.look", json!({}), &[], None).await.unwrap();
+    s.dispatch(&anon(), "api.look", json!({}), &[], None).await.unwrap();
+    assert_eq!(srv.hits(), 4, "nor is a read, however often");
+}
+
+#[tokio::test]
+async fn an_answer_settles_a_write_and_a_5xx_does_not() {
+    use crate::testserver::Reply;
+    for (status, held) in [(200, false), (400, false), (429, false), (500, true), (502, true), (504, true)] {
+        let (srv, s) = pay_surface(&format!("s{status}"), move |_, _| Reply::json("{}").with_status(status), HOLD).await;
+        pay(&s, 1).await;
+        assert_eq!(pay(&s, 1).await.contains("WRITE_IN_DOUBT"), held, "{status}");
+        assert_eq!(srv.hits(), if held { 1 } else { 2 }, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn of_two_overlapping_identical_writes_one_is_sent() {
+    use crate::testserver::Reply;
+    let (srv, s) = pay_surface("overlap", |_, _| Reply::json("{}").after(300), HOLD).await;
+    let all = tokio::join!(pay(&s, 1), pay(&s, 1), pay(&s, 1), pay(&s, 2));
+    let held = [&all.0, &all.1, &all.2, &all.3].iter().filter(|r| r.contains("WRITE_IN_DOUBT")).count();
+    assert_eq!((held, srv.hits()), (2, 2), "{all:?}");
+    pay(&s, 1).await;
+    assert_eq!(srv.hits(), 3, "answered, so it may go again");
+}
+
+#[tokio::test]
+async fn a_write_whose_caller_hung_up_stays_held() {
+    use crate::testserver::Reply;
+    let (srv, s) = pay_surface("hungup", |_, _| Reply::json("{}").after(600), HOLD).await;
+    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(200), pay(&s, 1)).await;
+    assert!(gave_up.is_err());
+    assert!(pay(&s, 1).await.contains("WRITE_IN_DOUBT"));
+    assert_eq!(srv.hits(), 1);
+}
+
+#[tokio::test]
+async fn by_default_a_lost_write_may_be_sent_again() {
+    use crate::testserver::Reply;
+    let (srv, s) = pay_surface("default", |_, _| Reply::json("{}").with_status(504), "").await;
+    pay(&s, 1).await;
+    pay(&s, 1).await;
+    assert_eq!(srv.hits(), 2);
+}
+
+#[tokio::test]
+async fn a_held_write_gives_its_breaker_probe_back() {
+    use crate::testserver::Reply;
+    let top = format!("{HOLD}overlays:\n  - {{tool: api.pay, breaker: {{consecutive_failures: 1, cooldown_s: 0}}}}\n");
+    let (srv, s) = pay_surface("probe", |n, _| Reply::json("{}").with_status(if n == 1 { 504 } else { 200 }), &top).await;
+    pay(&s, 1).await; // opens the breaker, and is held
+    assert!(pay(&s, 1).await.contains("WRITE_IN_DOUBT"));
+    let other = pay(&s, 2).await;
+    assert!(!other.contains("BREAKER_OPEN"), "{other}");
+    assert_eq!(srv.hits(), 2);
+}
+
+#[tokio::test]
+async fn under_log_before_send_a_call_is_in_the_log_when_it_arrives() {
+    use crate::testserver::Reply;
+    let log = std::env::temp_dir().join(format!("minmcp_before_{}.ndjson", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let read = log.clone();
+    let top = format!("log_file: {log:?}\nlog_hmac_key: k\nlog_before_send: true\n");
+    let (srv, s) = pay_surface("before", move |_, _| {
+        Reply::json(json!({"lines": std::fs::read_to_string(&read).unwrap().lines().count()}).to_string())
+    }, &top).await;
+    assert!(pay(&s, 1).await.contains(r#""lines":1"#), "logged before it was sent");
+    assert!(pay(&s, 1).await.contains(r#""lines":3"#));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let events: Vec<_> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
+    assert_eq!(events, ["send", "call", "send", "call"]);
+    assert_eq!(lines[0]["args_mac"], lines[1]["args_mac"]);
+    assert_eq!(srv.hits(), 2);
+    assert!(crate::audit_chain::verify(log.to_str().unwrap(), "k").unwrap().ok());
+    let _ = std::fs::remove_file(&log);
+}
+
+#[tokio::test]
+async fn under_log_before_send_a_call_that_cannot_be_logged_is_not_sent() {
+    use crate::testserver::Reply;
+    for key in ["", "log_hmac_key: k\n"] {
+        let top = format!("log_file: stderr\n{key}log_before_send: true\n{HOLD}");
+        let (srv, mut s) = pay_surface(&format!("nolog{}", key.len()), |_, _| Reply::json("{}"), &top).await;
+        let path = std::env::temp_dir().join(format!("minmcp_nolog{}_{}", key.len(), std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        // Open for reading only, so that every write to it fails.
+        s.log = Some(AuditSink::File(Mutex::new(std::fs::File::open(&path).unwrap())));
+        let r = pay(&s, 1).await;
+        assert!(r.starts_with("AUDIT_UNAVAILABLE"), "{r}");
+        s.log = Some(AuditSink::Stderr);
+        assert!(!pay(&s, 1).await.contains("DOUBT"), "it never went out, so it is not held");
+        assert_eq!(srv.hits(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_step_with_a_5xx_is_not_called_safe_to_run_again() {
+    use crate::testserver::Reply;
+    let top = "workflows:\n  - id: w\n    description: d\n    inputs: {type: object}\n    steps:\n      - {id: a, tool: api.pay, input: {body: {amount: 1}}}\n";
+    let (_srv, s) = pay_surface("wf", |_, _| Reply::json("{}").with_status(504), top).await;
+    let r = s.cli_call(&anon(), "w", json!({}), &[]).await.unwrap();
+    let text = result_text(&r);
+    assert!(text.contains(r#""outcome":"unknown""#) && text.contains("do not re-run"), "{text}");
+}
+
+#[test]
+fn settings_that_could_not_keep_their_promise_are_refused() {
+    let up = "upstreams:\n  - {name: a, url: \"http://x\"}\n";
+    let err = |extra: &str| Config::from_yaml(&format!("{up}{extra}")).err().map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(err("log_before_send: true\n").contains("log_file"));
+    assert!(err("lost_write_hold_s: 30\n").contains("at least 600"));
+    assert_eq!(err("lost_write_hold_s: 600\n"), "");
 }
