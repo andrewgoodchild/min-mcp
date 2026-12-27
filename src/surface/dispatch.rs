@@ -9,6 +9,24 @@ use crate::gate_core::{clear, Cleared, Verdict, Visible};
 use crate::backend::Reach;
 
 /// A call refused before anything was sent upstream.
+/// Stands for every tool a caller can't call, in rate limits. One name for them
+/// all: the ids are the caller's own words, and a bucket for each would let it
+/// fill the table, or start a new limit with every guess.
+const UNSEEN: &str = "tools it can't call";
+
+/// How much of an id nobody may recognize goes into the log.
+const LOGGED_ID_MAX: usize = 200;
+
+fn rate_limited_result(what: &str, retry_in_s: u64) -> Value {
+    text_result(
+        format!(
+            "RATE_LIMITED: {what} — retry in ~{retry_in_s}s. Do not retry before then; \
+             batch the work or use a different tool meanwhile."
+        ),
+        true,
+    )
+}
+
 fn not_sent(result: Value) -> Result<(Value, Reach)> {
     Ok((result, Reach::NotSent))
 }
@@ -59,6 +77,10 @@ impl Surface {
         // landing mid-call could pair a tool with another version's overlay.
         let cat = self.cat();
         let Some(visible) = cat.def(tool_id).cloned().and_then(|t| self.may_call(caller, tool_id, t)) else {
+            let exists = cat.def(tool_id).is_some() || self.workflow_by_id.contains_key(tool_id);
+            if let Some(limited) = self.refuse_unseen(caller, tool_id, exists) {
+                return not_sent(limited);
+            }
             return not_sent(text_result(
                 format!(
                     "unknown tool_id {tool_id:?} —{} {}",
@@ -77,13 +99,7 @@ impl Surface {
         // hidden tools), before any work. A refusal is a continuation prompt.
         if let Some((what, retry_in_s)) = self.rate_limited(caller, tool_id, overlay) {
             self.log_event(caller, "rate_limited", json!({"tool_id": tool_id, "limit": what, "retry_in_s": retry_in_s}));
-            return not_sent(text_result(
-                format!(
-                    "RATE_LIMITED: {what} — retry in ~{retry_in_s}s. Do not retry before then; \
-                     batch the work or use a different tool meanwhile."
-                ),
-                true,
-            ));
+            return not_sent(rate_limited_result(&what, retry_in_s));
         }
         // External authorizer, if one is configured: after visibility (a tool
         // the caller cannot see is never described to it) and rate limits (a
@@ -145,6 +161,7 @@ impl Surface {
                             "source": source,
                             "fix": "this value comes from the session/environment, not the agent; it is not available"
                         });
+                        self.log_refused(caller, tool_id, "user_supplied", &e, args_mac.as_deref());
                         return not_sent(text_result(format!("USER_SUPPLIED_MISSING: {e}"), true));
                     }
                 }
@@ -164,6 +181,7 @@ impl Surface {
                      over-declares its requirements, set `preflight: false` in its overlay (or \
                      globally) to let the call reach the upstream."
                 );
+                self.log_refused(caller, tool_id, "preflight", &se, args_mac.as_deref());
                 return not_sent(text_result(format!("PREFLIGHT_ERROR: {se}"), true));
             }
         }
@@ -525,6 +543,40 @@ impl Surface {
             return Some((message.clone(), retry_in_s));
         }
         None
+    }
+
+    /// A call of a tool the caller can't see, or that doesn't exist: count it
+    /// against the caller's limits and log it. `Some` is the answer to give if
+    /// it is over one. The two cases differ in the log only: to the caller, a
+    /// hidden tool must look just like one that isn't there.
+    pub(super) fn refuse_unseen(&self, caller: &Caller, tool_id: &str, exists: bool) -> Option<Value> {
+        let mut id = tool_id.to_string();
+        truncate_in_place(&mut id, LOGGED_ID_MAX);
+        if let Some((what, retry_in_s)) = self.rate_limited(caller, UNSEEN, None) {
+            self.log_event(caller, "rate_limited", json!({"tool_id": id, "limit": what, "retry_in_s": retry_in_s}));
+            return Some(rate_limited_result(&what, retry_in_s));
+        }
+        if exists {
+            self.log_event(caller, "denied", json!({"tool_id": id, "scopes": caller.scopes}));
+        } else {
+            self.log_event(caller, "unknown_tool", json!({"tool_id": id}));
+        }
+        None
+    }
+
+    /// Log a call refused for what is in it. `e` says what is wrong; only its
+    /// kind and the field go in, never a value.
+    pub(super) fn log_refused(&self, caller: &Caller, tool_id: &str, reason: &str, e: &Value, args_mac: Option<&str>) {
+        let mut id = tool_id.to_string();
+        truncate_in_place(&mut id, LOGGED_ID_MAX);
+        let mut fields = json!({"tool_id": id, "reason": reason, "field": e["field"]});
+        if let Some(kind) = e.get("error") {
+            fields["error"] = kind.clone();
+        }
+        if let Some(mac) = args_mac {
+            fields["args_mac"] = json!(mac);
+        }
+        self.log_event(caller, "refused", fields);
     }
 
     /// Follow a paginated list: from `first`, read the next cursor, re-call with it

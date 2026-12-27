@@ -443,7 +443,8 @@ once.
 
 ## Rate limits
 
-Token buckets on tool calls (`search_tools` and `get_tool_details` are free),
+Token buckets on tool calls (`search_tools` and `get_tool_details` are free; a call
+of a tool the caller can't see counts, and all such calls share one `per_tool` bucket),
 keyed by the caller's subject. A refused call is a `RATE_LIMITED` isError result
 with a retry-after — a continuation prompt the agent can act on, not a protocol
 error — and never reaches the upstream, the breaker, or the usage prior.
@@ -489,8 +490,9 @@ and never grants a scope: it names a socket, not a person.
 ## Audit log
 
 `log_file` writes one NDJSON line per event — `search`, `details`, `call`,
-`paginate`, `workflow`, `breaker`, `rate_limited`, `shadow`, and under
-report-only `would_deny` / `would_rate_limit` — to a file, or to
+`paginate`, `workflow`, `breaker`, `rate_limited`, `denied` (a tool the caller's
+scopes don't grant), `unknown_tool`, `refused` (malformed, or stopped by the
+pre-flight check), `shadow`, and under report-only `would_deny` / `would_rate_limit` — to a file, or to
 `stderr` for containers (where the platform's log shipper forwards it to the
 SIEM; stdout is never an option because on stdio it *is* the protocol). Every
 line carries `ts_ms`, `event`, and `caller` (the subject, or `anonymous`); a

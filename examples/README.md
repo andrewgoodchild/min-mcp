@@ -12,7 +12,8 @@ These mount a small **bundled** sample spec ([`specs/acme-store.json`](specs/acm
 minmcp inspect --config examples/demo-overlays.yaml                     # surface stats
 minmcp map     --config examples/demo-overlays.yaml                     # source map: which tool each overlay patched
 minmcp help    --config examples/demo-overlays.yaml acme.widgets/create # see the patched schema
-minmcp lint    --config examples/demo-overlays.yaml                     # best-practice smells
+minmcp lint    --config examples/demo-raw.yaml                          # the spec as it comes: one tool flagged
+minmcp lint    --config examples/demo-overlays.yaml                     # with the overlays: none
 minmcp search  --config examples/demo-overlays.yaml "look up a widget"  # search + aliases
 ```
 

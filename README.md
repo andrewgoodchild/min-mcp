@@ -183,7 +183,8 @@ demo config, annotated line by line (`examples/demo-overlays.yaml`):
 ./target/release/minmcp help --config examples/demo-overlays.yaml acme.widgets/create
 # the schema the agent sees: overlay-patched — undocumented param now required,
 # enum constrained, an env-injected field stripped so the agent can't fabricate it
-./target/release/minmcp lint --config examples/demo-overlays.yaml   # find what needs fixing
+./target/release/minmcp lint --config examples/demo-raw.yaml        # the spec as it comes: one tool flagged
+./target/release/minmcp lint --config examples/demo-overlays.yaml   # with the overlays: none
 ./target/release/minmcp map  --config examples/demo-overlays.yaml   # which tools an overlay touched
 ```
 

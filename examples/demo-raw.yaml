@@ -1,0 +1,11 @@
+# The spec of demo-overlays.yaml as it comes, with no overlays: what there is to fix.
+#
+#   minmcp lint --config examples/demo-raw.yaml        # flags acme.widgets/create
+#   minmcp lint --config examples/demo-overlays.yaml   # the same tools, fixed: none flagged
+
+mode: three_tool
+
+upstreams:
+  - name: acme
+    spec: specs/acme-store.json
+    base_url: http://localhost:8787      # placeholder — inspection needs no server

@@ -57,6 +57,11 @@ All notable changes to min-mcp. Format loosely follows
 
 ### Security
 
+- **Every refused tool call is in the audit log, and counts against the caller's rate limits.** With
+  scopes enforced, a call of a tool the caller isn't granted left no line and was free, so a caller
+  could probe unseen and without end. It is now `denied`, one of a tool that doesn't exist is
+  `unknown_tool`, and a malformed one or one that fails the pre-flight check is `refused`. Never
+  the arguments. The caller is told the same as before.
 - **An authorizer answer that can't be read no longer allows the call.** A 2xx whose body was
   cut off counted as an empty body, which means allow, though it may have said
   `"allow": false`. It is now an outage. Answers are capped at 64 KiB.

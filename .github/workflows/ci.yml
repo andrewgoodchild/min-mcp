@@ -30,6 +30,11 @@ jobs:
         run: cargo clippy --release --all-targets -- -D warnings
       - name: Test (unit + stdio/HTTP end-to-end + feature coverage)
         run: cargo test --release
+      # Not the proofs themselves, whose tools take 15 GB: only that nothing they
+      # rest on has changed since someone ran proofs/check.sh.
+      - name: Proofs are up to date
+        if: runner.os == 'Linux'
+        run: proofs/fresh.sh
 
   # Informational: run the external MCP-spec compliance suite against a
   # self-contained min-mcp server (a checked-in mini OpenAPI spec, no network,
