@@ -65,6 +65,11 @@ impl BreakerState {
         Decision::Allow { probe: true }
     }
 
+    /// The probe that `check` let through was never sent: let another go.
+    pub(super) fn abandon_probe(&mut self) {
+        self.probe_started = None;
+    }
+
     /// Record a call's outcome. A success closes the breaker outright; a
     /// failure counts toward the threshold — and a FAILED PROBE re-opens
     /// immediately for another full cooldown (no need to re-accumulate).

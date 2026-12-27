@@ -1,0 +1,3 @@
+import Gate.Verification.Theorems
+
+#only_standard_axioms gate.permit_iff gate.no_call_without_a_yes gate.report_only_never_refuses gate.the_same_tool

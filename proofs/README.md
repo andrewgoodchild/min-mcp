@@ -1,15 +1,21 @@
 # Proofs
 
-min-mcp's audit log has a small core, [`src/audit_core.rs`](../src/audit_core.rs), that signs
-lines, keeps the ones the disk refused, picks up after a restart, and decides what
-`minmcp audit-verify` accepts. These proofs are about that Rust file, the one min-mcp is built
-from. [hax](https://github.com/cryspen/hax) and [Aeneas](https://github.com/AeneasVerif/aeneas)
-translate it to [Lean](https://lean-lang.org), and Lean checks the theorems.
+Some decisions in min-mcp are made by small files of plain Rust, and there is a proof about
+each. The proofs are about those Rust files themselves, the ones min-mcp is built from.
+[hax](https://github.com/cryspen/hax) and [Aeneas](https://github.com/AeneasVerif/aeneas)
+translate them to [Lean](https://lean-lang.org), and Lean checks the theorems.
 
-## What is proved
+| Rust | Decides | Proofs |
+|---|---|---|
+| [`audit_core.rs`](../src/audit_core.rs) | what goes in a signed audit log, and which logs `audit-verify` accepts | [`audit/`](audit/proofs/lean/Audit/Verification/Theorems.lean) |
+| [`scope_core.rs`](../src/scope_core.rs) | which tools a caller's scopes grant | [`scopes/`](scopes/proofs/lean/Scopes/Verification/Theorems.lean) |
+| [`gate_core.rs`](../src/gate_core.rs) | whether a tool call may go to an upstream at all | [`gate/`](gate/proofs/lean/Gate/Verification/Theorems.lean) |
+| [`write_core.rs`](../src/write_core.rs) | which writes may not be sent again yet (`lost_write_hold_s`) | [`writes/`](writes/proofs/lean/Writes/Verification/Theorems.lean) |
 
-In [`Theorems.lean`](audit/proofs/lean/Audit/Verification/Theorems.lean), for any lines, any
-number of them, and any order of recording, failed or partial writes, and restarts:
+## The audit log
+
+For any lines, any number of them, and any order of recording, failed or partial writes, and
+restarts:
 
 | Theorem | In words |
 |---|---|
@@ -17,12 +23,11 @@ number of them, and any order of recording, failed or partial writes, and restar
 | `cut_log_passes` | So does any part of it cut at a line's end, such as what a crash leaves. |
 | `passing_log_was_not_altered` | A log that passes is, byte for byte, the first so many lines min-mcp wrote. Nothing was changed, inserted, moved, or removed from the middle. |
 | `passing_log_is_true` | The two together: what a passing log says was recorded is what min-mcp was asked to record. |
+| `saved_means_in_the_file` | Once `saved` says yes, the file holds every line recorded, whole. This is what a call waits for under `log_before_send`. |
 | `refused_changes_nothing` | Text that isn't one line ending in a brace is refused, with no trace. |
+| `recording_returns` | Recording a line never panics or hangs, as long as it fits in memory. |
 
-In [`Returns.lean`](audit/proofs/lean/Audit/Verification/Returns.lean), `recording_returns`:
-recording a line never panics or hangs, as long as it fits in memory.
-
-## What isn't
+Not proved:
 
 - **That HMAC-SHA256 can't be forged** is assumed, and stated as `Unforged`. So is that the key
   is secret. That a tag is 64 characters of hex is assumed as `Hex`.
@@ -32,10 +37,80 @@ recording a line never panics or hangs, as long as it fits in memory.
   copied it could put it in the place of the line that then took its number, though every line
   after that would fail.
 - **The code around the core**, in `audit_chain.rs`: files, JSON, the key, splitting a file into
-  lines, and removing an unfinished last line. It is tested. Nor that every call is logged:
-  a call is logged after it is sent, and goes ahead if logging fails.
-- **The tools.** You trust the Rust compiler, the translation by Charon and Aeneas with its models
-  of slices and vectors, and Lean.
+  lines, and removing an unfinished last line. It is tested. "In the file" means handed to the
+  operating system, not that a disk survives losing power.
+- **That every call is logged.** By default a call is logged once it is over, and goes ahead if
+  logging fails. Under `log_before_send` it is logged first or not sent, which is tested.
+
+## Scopes
+
+For any rules, any scopes held, and any tool id:
+
+| Theorem | In words |
+|---|---|
+| `matches_exact` | A pattern that ends in `*` matches every id that begins with the rest of it. Any other matches that one id. |
+| `allowed_exact` | A tool is let through exactly when there are no rules, or a rule names both a scope the caller holds and a pattern that matches. The answer always comes: no panic, no endless loop. |
+| `nothing_granted_nothing_seen` | Once there are rules, a caller who holds none of their scopes sees no tool. |
+| `more_scopes_never_hide` | Holding more scopes never takes a tool away. |
+| `order_does_not_matter` | Neither the order of the rules nor that of the scopes changes an answer. |
+
+Not proved: that the caller's scopes are the right ones (that is authentication), that every path
+to a tool asks this question, and that the adapter in `config.rs` reads the lists it is given,
+which is one line of indexing for each method. Under `scopes.report_only` the answer is logged
+and not enforced.
+
+## The gate
+
+The function that sends a tool call takes a `Permit`, and uses it up. Only `gate_core.rs` can make
+one: the field is private, which the Rust compiler checks. It takes three steps, one after the
+other: the scopes, the authorizer, and right before each send, the hold and the log.
+
+| Theorem | In words |
+|---|---|
+| `permit_iff` | A call gets a permit exactly when the settings allow it, for every setting and every outcome of the checks. |
+| `no_call_without_a_yes` | With everything on and nothing on report-only or fail-open: a call that gets a permit was granted by the scope rules, allowed by the authorizer, and logged, and a write is being held. |
+| `report_only_never_refuses` | With both on report-only, neither the scopes nor the authorizer stop a call. |
+| `the_same_tool` | The permit is for the tool that was checked. |
+
+Together with the other proofs: with everything on, **no tool call leaves min-mcp unless the scope
+rules grant it, the authorizer allowed it and the log has it, and a write that may have happened
+isn't sent again while it is held.**
+
+Not proved: that the gate is told the truth about each check, such as what the authorizer
+answered. That is a few lines in `surface/dispatch.rs` and `surface/sending.rs`, and tested. The
+arguments aren't part of the permit: the authorizer is asked about what the agent sent, before
+defaults and injected values are filled in. Reading a resource or a prompt isn't a tool call,
+and only goes by the scopes.
+
+## Lost writes
+
+For any writes, overlapping in any way, answered or not, and however much time goes by:
+
+| Theorem | In words |
+|---|---|
+| `never_sent_again` | If the same write was sent twice, then in between, the outcome of the first became known or its whole hold went by. |
+| `numbers_are_unique` | No two sent writes share a number, so an outcome can't release the wrong one. |
+| `held_for_a_reason` | A write is only refused as already sent if the same one was, its outcome isn't known, and its hold isn't over. |
+| `settled_is_released` | Once a write's outcome is known, it no longer holds anything back. |
+| `begin_returns`, `settle_returns` | Both always answer: no panic, no endless loop. |
+
+Not proved:
+
+- **That two different writes never share a key**, a SHA-256 of the tool and its arguments. If they
+  did, one would be held back that needn't be.
+- **What counts as a known outcome**, and that every call asks first. Both are in
+  `surface/sending.rs` and `backend.rs`, and tested. An answer below 500 settles a write. So does
+  an MCP server's answer, error or not.
+- **Anything past this process.** The held writes are in memory: a restart forgets them, and two
+  copies of min-mcp don't know of each other's. Nor can it know of a repeat that a client, a
+  gateway or the upstream makes itself. An HTTP MCP server that answers 404 to say it has forgotten the
+  session gets the call once more, as MCP asks: it didn't take the first.
+
+## What you trust
+
+The Rust compiler, the translation by Charon and Aeneas with its models of slices and vectors, and
+Lean. `Check.lean` in each folder fails the build if a theorem rests on a gap or on any axiom but
+Lean's standard three.
 
 ## Checking them
 
@@ -44,9 +119,9 @@ On an Apple silicon Mac or Linux, with `rustup` and `elan`:
 ```
 proofs/setup.sh     # once: about 15 GB, all inside proofs/
 proofs/check.sh     # translate the Rust again, and check every proof
-proofs/mutants.py   # break the Rust in 15 ways, and expect the proofs to fail each time
+proofs/mutants.py   # break the Rust in ways that matter, and expect a proof to fail each time
 ```
 
-`Check.lean` fails the build if a theorem rests on a gap or on any axiom but Lean's standard
-three. After a change to `audit_core.rs`, run `check.sh` and commit the new translation in
-`audit/proofs/lean/Audit/Extraction`, which isn't edited by hand.
+The last two take names, such as `scopes`, to do only some. After a change to one of the Rust
+files, run `check.sh` and commit the new translation in its `Extraction` folder, which isn't
+edited by hand. Lemmas shared by all of the proofs are in `common/`.

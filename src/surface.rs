@@ -55,6 +55,7 @@ mod ratelimit;
 mod resources;
 pub use resources::UnknownResource;
 mod results;
+mod sending;
 mod shadow;
 mod workflow;
 #[cfg(test)]
@@ -123,6 +124,10 @@ pub struct Surface {
     resource_origin: Mutex<HashMap<String, Vec<usize>>>,
     /// tool_id -> circuit-breaker state, for tools whose overlay sets `breaker:`.
     breakers: Mutex<HashMap<String, breaker::BreakerState>>,
+    /// Writes that may not be sent again yet (`lost_write_hold_s`).
+    writes: Mutex<crate::write_core::Writes>,
+    /// What the times in `writes` count from.
+    started: Instant,
     /// Token buckets for `rate_limits` and overlay `rate_limit`.
     limits: ratelimit::Buckets,
     /// The external authorizer (`authorizer:`), asked before every upstream
@@ -255,6 +260,8 @@ impl Surface {
             cache_epoch: Mutex::new(HashMap::new()),
             resource_origin: Mutex::new(HashMap::new()),
             breakers: Mutex::new(HashMap::new()),
+            writes: Mutex::new(crate::write_core::Writes::new()),
+            started: Instant::now(),
             limits: ratelimit::Buckets::default(),
             authorizer,
             upstream_slots: (config_max_concurrent > 0)
@@ -330,11 +337,17 @@ impl Surface {
         }
     }
 
-    /// Append one NDJSON audit event (best-effort; logging never fails a
-    /// request). Every line carries who acted (`caller`: the subject, or
-    /// `anonymous`), the event kind, and the event's own fields.
+    /// Append one NDJSON audit event, best-effort: a request doesn't fail for it.
     fn log_event(&self, caller: &Caller, event: &str, fields: Value) {
-        let Some(sink) = &self.log else { return };
+        self.log_line(caller, event, fields);
+    }
+
+    /// Append one NDJSON audit line. Every line carries who acted (`caller`: the
+    /// subject, or `anonymous`), the event kind, and the event's own fields.
+    /// True once the sink has the whole line, and every one before it if the
+    /// log is signed.
+    fn log_line(&self, caller: &Caller, event: &str, fields: Value) -> bool {
+        let Some(sink) = &self.log else { return false };
         // Held until the line is written: a line's place in the chain has to be
         // its place in the file, or verification reads the swap as tampering.
         let mut chain = self.log_chain.as_ref().map(lock);
@@ -349,10 +362,10 @@ impl Surface {
                 AuditSink::File(f) => chain.write(line, &mut *lock(f)),
                 AuditSink::Stderr => chain.write(line, &mut std::io::stderr().lock()),
             };
-            if let Err(e) = written {
+            if let Err(e) = &written {
                 crate::log_error!("audit line not written ({event}): {e}. Kept, to go ahead of the next one");
             }
-            return;
+            return written.is_ok();
         }
         // One write per line, so nothing sharing the sink lands inside it.
         use std::io::Write;
@@ -361,9 +374,10 @@ impl Surface {
             AuditSink::File(f) => lock(f).write_all(line.as_bytes()),
             AuditSink::Stderr => std::io::stderr().lock().write_all(line.as_bytes()),
         };
-        if let Err(e) = written {
+        if let Err(e) = &written {
             crate::log_error!("audit line lost ({event}): {e}");
         }
+        written.is_ok()
     }
 
     /// Visibility as enforced. Under `scopes.report_only` everything is
@@ -372,21 +386,32 @@ impl Surface {
         self.config.scopes.report_only || self.config.allowed(tool_id, &caller.scopes)
     }
 
-    /// The gate for a CALL — every call path goes through this, so
-    /// report-only cannot be bypassed by a new one. Logs `would_deny` for a
+    /// What the config asks of a call before it may go out.
+    fn gate(&self) -> crate::gate_core::Settings {
+        let az = self.authorizer.as_ref();
+        crate::gate_core::Settings {
+            scopes_report_only: self.config.scopes.report_only,
+            no_authorizer: az.is_none(),
+            authorizer_report_only: az.is_some_and(|a| a.report_only()),
+            fail_open: az.is_some_and(|a| a.fail_open()),
+            hold_writes: self.config.lost_write_hold_s > 0,
+            log_before_send: self.config.log_before_send,
+        }
+    }
+
+    /// The gate for a CALL of `tool`, whose id is `id` — every call path goes
+    /// through this, so report-only cannot be bypassed by a new one. Logs `would_deny` for a
     /// call the rules would refuse under `scopes.report_only`. Listing and
     /// search use [`Self::allowed`] and are not logged: what a caller would
     /// lose is the call, and a search per keystroke would bury it.
-    fn may_call(&self, caller: &Caller, id: &str) -> bool {
-        if !self.config.scopes.report_only {
-            return self.config.allowed(id, &caller.scopes);
-        }
-        if !self.config.allowed(id, &caller.scopes) {
+    fn may_call<T>(&self, caller: &Caller, id: &str, tool: T) -> Option<crate::gate_core::Visible<T>> {
+        let granted = self.config.allowed(id, &caller.scopes);
+        let visible = crate::gate_core::see(&self.gate(), tool, granted);
+        if visible.is_some() && !granted {
             self.log_event(caller, "would_deny", json!({"tool_id": id, "scopes": caller.scopes}));
         }
-        true
+        visible
     }
-
 
     /// Has an overlay changed what this tool returns? Its upstream `outputSchema`
     /// then describes a shape the result no longer has, and clients validate
@@ -821,8 +846,9 @@ impl Surface {
         fields: &[String],
         meta: Option<&Map<String, Value>>,
     ) -> Result<Value> {
-        if let Some(&i) = self.workflow_by_id.get(id).filter(|_| self.may_call(caller, id)) {
-            let wf = &self.config.workflows[i];
+        let wf = self.workflow_by_id.get(id).map(|&i| &self.config.workflows[i]);
+        if let Some(wf) = wf.and_then(|wf| self.may_call(caller, id, wf)) {
+            let wf = *wf.tool();
             return self.execute_workflow(caller, wf, args, fields, meta).await;
         }
         self.dispatch(caller, id, args, fields, meta).await

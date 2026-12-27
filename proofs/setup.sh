@@ -11,7 +11,7 @@ case "$(uname -sm)" in
   "Linux x86_64") P=x86_64-unknown-linux-gnu SHA=5ac30d212d682b9e4f83ae7de3611b03a9e1eb716a7c308909c166418e3941a9 ;;
   *) echo "hax has no build for $(uname -sm)" >&2; exit 1 ;;
 esac
-mkdir -p "$T/bin" "$T/dl" "$RUSTUP_HOME" "$CARGO_HOME" "$ELAN_HOME"
+mkdir -p "$T/packages" "$T/bin" "$T/dl" "$RUSTUP_HOME" "$CARGO_HOME" "$ELAN_HOME"
 if [ ! -x "$T/bin/cargo-hax" ]; then
   F="$T/dl/cargo-hax-$P.tar.zst"
   curl -fsSL -o "$F" "https://github.com/pereq-dev/hax/releases/download/cargo-hax-v$VERSION/cargo-hax-$P.tar.zst"

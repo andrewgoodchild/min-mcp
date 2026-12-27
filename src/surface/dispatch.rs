@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use super::*;
+use crate::gate_core::{clear, Cleared, Verdict, Visible};
 
 use crate::backend::Reach;
 
@@ -57,7 +58,7 @@ impl Surface {
         // and injected fields must all come from the same one, or a re-index
         // landing mid-call could pair a tool with another version's overlay.
         let cat = self.cat();
-        let Some(t) = cat.def(tool_id).cloned().filter(|_| self.may_call(caller, tool_id)) else {
+        let Some(visible) = cat.def(tool_id).cloned().and_then(|t| self.may_call(caller, tool_id, t)) else {
             return not_sent(text_result(
                 format!(
                     "unknown tool_id {tool_id:?} —{} {}",
@@ -67,6 +68,7 @@ impl Surface {
                 true,
             ));
         };
+        let t = visible.tool().clone();
         let (idx, original_name, read_only) = (t.upstream_idx, t.name.clone(), t.read_only);
         // One overlay lookup for the whole call path: limits, the guards below,
         // the response transform, and the cache all read from this.
@@ -89,8 +91,8 @@ impl Surface {
         // be authorized) and before defaults and injected values (it sees what
         // the agent asked, and a secret never leaves the proxy). One round trip
         // per call; a pagination follow-up is the same call.
-        let authz = match self.authorize(caller, &t, tool_id, &arguments, meta).await {
-            Ok(label) => label,
+        let (cleared, authz) = match self.authorize(caller, visible, tool_id, &arguments, meta).await {
+            Ok(yes) => yes,
             Err(refusal) => return not_sent(refusal),
         };
         // Over the arguments as the CALLER sent them, before defaults and
@@ -232,7 +234,18 @@ impl Surface {
                 // far more than the upstream work it exists to bound.
                 let called = {
                     let _slot = self.upstream_slot().await;
-                    self.upstreams[idx].call_tool_reach(&original_name, call_args, &extra_headers, meta, deadline).await
+                    let (permit, sending) = match self.before_send(caller, &cleared, &call_args, args_mac.as_deref()) {
+                        Ok(s) => s,
+                        Err(refusal) => {
+                            if was_probe {
+                                lock(&self.breakers).entry(tool_id.to_string()).or_default().abandon_probe();
+                            }
+                            return not_sent(refusal);
+                        }
+                    };
+                    let called = self.upstreams[idx].call_tool(permit, call_args, &extra_headers, meta, deadline).await;
+                    self.sent(sending, called.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
+                    called
                 };
                 if called.is_err() {
                     reach = Reach::NoAnswer;
@@ -297,7 +310,7 @@ impl Surface {
             if let Some(p) = paginate {
                 if !is_error {
                     let (merged, partial) = self
-                        .paginate(caller, idx, &original_name, arguments, header_templates, meta, result, p, deadline)
+                        .paginate(caller, &cleared, args_mac.as_deref(), arguments, header_templates, meta, result, p, deadline)
                         .await?;
                     result = merged;
                     partial_pages = partial;
@@ -371,70 +384,81 @@ impl Surface {
         Ok((result, reach))
     }
 
-    /// Ask the external authorizer about this call, if one is configured.
-    /// `Ok(None)`: no authorizer. `Ok(Some(label))`: proceed, and say on the
-    /// call's audit line why — `allow`, or under report-only / fail-open the
-    /// decision that was NOT enforced. `Err(result)`: the isError result to
-    /// return instead of calling the upstream.
+    /// Ask the external authorizer about this call, if one is configured, and
+    /// clear the call if it may go on. With it comes what its audit line says
+    /// of why: nothing without an authorizer, `allow`, or under report-only /
+    /// fail-open the decision that was NOT enforced. `Err(result)`: the isError
+    /// result to return instead of calling the upstream.
     async fn authorize(
         &self,
         caller: &Caller,
-        t: &ToolDef,
+        visible: Visible<Arc<ToolDef>>,
         tool_id: &str,
         arguments: &Value,
         meta: Option<&Map<String, Value>>,
-    ) -> Result<Option<&'static str>, Value> {
+    ) -> Result<(Cleared<Arc<ToolDef>>, Option<&'static str>), Value> {
         use crate::authz::Decision;
-        let Some(az) = &self.authorizer else { return Ok(None) };
         let started = Instant::now();
-        let req = crate::authz::Request {
-            caller,
-            tool_id,
-            upstream: self.upstreams[t.upstream_idx].name(),
-            name: &t.name,
-            read_only: t.read_only,
-            arguments,
-            meta,
-        };
-        let decision = az.decide(&req).await;
-        let latency_ms = started.elapsed().as_millis() as u64;
-        match decision {
-            Decision::Allow => Ok(Some("allow")),
-            Decision::Deny { reason } if az.report_only() => {
-                self.log_event(caller, "authz_would_deny", json!({"tool_id": tool_id, "reason": reason, "latency_ms": latency_ms}));
-                Ok(Some("would_deny"))
+        let decision = match &self.authorizer {
+            None => None,
+            Some(az) => {
+                let t = visible.tool();
+                let req = crate::authz::Request {
+                    caller,
+                    tool_id,
+                    upstream: self.upstreams[t.upstream_idx].name(),
+                    name: &t.name,
+                    read_only: t.read_only,
+                    arguments,
+                    meta,
+                };
+                Some(az.decide(&req).await)
             }
-            Decision::Deny { reason } => {
-                self.log_event(caller, "authz_denied", json!({"tool_id": tool_id, "reason": reason, "latency_ms": latency_ms}));
-                Err(text_result(
+        };
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let verdict = match &decision {
+            None => Verdict::NotAsked,
+            Some(Decision::Allow) => Verdict::Allow,
+            Some(Decision::Deny { .. }) => Verdict::Deny,
+            Some(Decision::Unavailable { .. }) => Verdict::NoAnswer,
+        };
+        let cleared = clear(&self.gate(), visible, &verdict);
+        let (label, refusal) = match decision {
+            None => (None, String::new()),
+            Some(Decision::Allow) => (Some("allow"), String::new()),
+            Some(Decision::Deny { reason }) => {
+                let event = if cleared.is_some() { "authz_would_deny" } else { "authz_denied" };
+                self.log_event(caller, event, json!({"tool_id": tool_id, "reason": reason, "latency_ms": latency_ms}));
+                (
+                    Some("would_deny"),
                     format!(
                         "AUTHZ_DENIED: {tool_id} — {reason}. The authorizer refused this call. Do not retry it \
                          with the same arguments, and do not work around it with another tool; report the \
                          reason, or change the request only if the reason says how."
                     ),
-                    true,
-                ))
+                )
             }
-            Decision::Unavailable { why } => {
-                // Report-only never refuses, so an outage under it serves too.
-                let served = az.fail_open() || az.report_only();
+            Some(Decision::Unavailable { why }) => {
                 self.log_event(
                     caller,
                     "authz_unavailable",
-                    json!({"tool_id": tool_id, "error": why, "served": served, "latency_ms": latency_ms}),
+                    json!({"tool_id": tool_id, "error": why, "served": cleared.is_some(), "latency_ms": latency_ms}),
                 );
-                if served {
+                if cleared.is_some() {
                     crate::log_warn!("authorizer did not answer ({why}); serving {tool_id} unchecked (fail_open / report_only)");
-                    return Ok(Some("unavailable"));
                 }
-                Err(text_result(
+                (
+                    Some("unavailable"),
                     format!(
                         "AUTHZ_UNAVAILABLE: the authorizer did not answer ({why}), so {tool_id} was not called. \
                          Retry later or report it; do not work around it with another tool."
                     ),
-                    true,
-                ))
+                )
             }
+        };
+        match cleared {
+            Some(c) => Ok((c, label)),
+            None => Err(text_result(refusal, true)),
         }
     }
 
@@ -519,8 +543,8 @@ impl Surface {
     async fn paginate(
         &self,
         caller: &Caller,
-        idx: usize,
-        name: &str,
+        cleared: &Cleared<Arc<ToolDef>>,
+        args_mac: Option<&str>,
         mut args: Value,
         templates: &[(String, SecretString)],
         meta: Option<&Map<String, Value>>,
@@ -528,6 +552,8 @@ impl Surface {
         p: &crate::config::Paginate,
         deadline: Option<std::time::Duration>,
     ) -> Result<(Value, bool)> {
+        let t = cleared.tool();
+        let idx = t.upstream_idx;
         // Parse each page's payload exactly once and carry it forward.
         let from_spec = matches!(self.upstreams[idx], crate::backend::Backend::Spec(_));
         let mut payload = result_payload(&first, from_spec);
@@ -568,7 +594,14 @@ impl Surface {
             // pagination and surfaces on the merged (partial) result instead.
             let paged = {
                 let _slot = self.upstream_slot().await;
-                self.upstreams[idx].call_tool(name, args.clone(), &headers, meta, deadline).await
+                match self.before_send(caller, cleared, &args, args_mac) {
+                    Ok((permit, sending)) => {
+                        let r = self.upstreams[idx].call_tool(permit, args.clone(), &headers, meta, deadline).await;
+                        self.sent(sending, r.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
+                        r.map(|(r, _)| r)
+                    }
+                    Err(refusal) => Ok(refusal), // an error result: stops here, as any other
+                }
             };
             let next = match paged {
                 Ok(n) if !n.get("isError").and_then(Value::as_bool).unwrap_or(false) => n,
@@ -616,7 +649,7 @@ impl Surface {
             }
         }
         let partial = stopped.is_some();
-        self.log_event(caller, "paginate", json!({"tool": name, "pages": pages, "items": count, "partial": partial}));
+        self.log_event(caller, "paginate", json!({"tool": t.name, "pages": pages, "items": count, "partial": partial}));
         Ok((merged, partial))
     }
 

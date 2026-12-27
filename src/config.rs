@@ -1160,6 +1160,17 @@ pub struct Config {
     /// whoever can rewrite the log can recompute it.
     #[serde(default)]
     pub log_hmac_key: Option<String>,
+    /// Log a `send` line before every tool call to an upstream, and refuse the call if the
+    /// line can't be written. Off, a call is logged once it is over, and goes
+    /// ahead when logging fails.
+    #[serde(default)]
+    pub log_before_send: bool,
+    /// Refuse to send a write again for this many seconds after sending the same
+    /// one (same tool, same arguments) if its outcome isn't known: still
+    /// running, timed out, cut off, or a 5xx. 0 (default) = off, and the agent
+    /// is only told to check before it retries. Kept in memory.
+    #[serde(default)]
+    pub lost_write_hold_s: u64,
     /// Fleet-wide token-bucket limits on tool calls. See [`RateLimits`].
     #[serde(default)]
     pub rate_limits: RateLimits,
@@ -1184,6 +1195,9 @@ pub struct Config {
     #[serde(skip)]
     overlay_index: HashMap<String, usize>,
 }
+
+/// The shortest `lost_write_hold_s`: well past the longest a call can take.
+const LOST_WRITE_HOLD_MIN_S: u64 = 600;
 
 /// Make one configured path relative to the config file's directory, in place.
 /// Absolute paths are left alone. Every path-valued config key goes through
@@ -1310,6 +1324,15 @@ impl Config {
                 tokio::sync::Semaphore::MAX_PERMITS
             );
         }
+        if self.log_before_send && self.log_file.is_none() {
+            anyhow::bail!("log_before_send is set but log_file is not: there is nowhere to log, so every call would be refused");
+        }
+        if (1..LOST_WRITE_HOLD_MIN_S).contains(&self.lost_write_hold_s) {
+            anyhow::bail!(
+                "lost_write_hold_s must be 0 (off) or at least {LOST_WRITE_HOLD_MIN_S}: a shorter hold \
+                 can end while the call it is about is still running"
+            );
+        }
         if self.http.limits.max_body_bytes == 0 {
             anyhow::bail!(
                 "http.limits.max_body_bytes must be at least 1: 0 refuses every request that \
@@ -1427,13 +1450,7 @@ impl Config {
     /// Is `tool_id` visible to a caller holding `granted` scopes?
     /// No rules configured => everything visible (opt-in security).
     pub fn allowed(&self, tool_id: &str, granted: &[String]) -> bool {
-        if self.scopes.rules.is_empty() {
-            return true;
-        }
-        self.scopes.rules.iter().any(|rule| {
-            granted.iter().any(|g| g == &rule.scope)
-                && rule.tools.iter().any(|p| pattern_match(p, tool_id))
-        })
+        crate::scope_core::allowed(&Held { rules: &self.scopes.rules, granted }, tool_id.as_bytes())
     }
 
     /// Build the tool_id -> overlay index (call after populating `overlays`).
@@ -1452,12 +1469,36 @@ impl Config {
     }
 }
 
+/// The rules and one caller's scopes, as the proved core reads them.
+struct Held<'a> {
+    rules: &'a [ScopeRule],
+    granted: &'a [String],
+}
+
+impl crate::scope_core::Policy for Held<'_> {
+    fn rules(&self) -> usize {
+        self.rules.len()
+    }
+    fn scope(&self, rule: usize) -> &[u8] {
+        self.rules[rule].scope.as_bytes()
+    }
+    fn patterns(&self, rule: usize) -> usize {
+        self.rules[rule].tools.len()
+    }
+    fn pattern(&self, rule: usize, i: usize) -> &[u8] {
+        self.rules[rule].tools[i].as_bytes()
+    }
+    fn held(&self) -> usize {
+        self.granted.len()
+    }
+    fn holds(&self, i: usize) -> &[u8] {
+        self.granted[i].as_bytes()
+    }
+}
+
 /// Exact match, or prefix match when the pattern ends with `*`.
 pub fn pattern_match(pattern: &str, value: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => value.starts_with(prefix),
-        None => pattern == value,
-    }
+    crate::scope_core::matches(pattern.as_bytes(), value.as_bytes())
 }
 
 /// A filter pattern matches a tool. A bare word (no `.`, no `*`) targets a whole

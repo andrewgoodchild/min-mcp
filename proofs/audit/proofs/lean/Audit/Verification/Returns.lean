@@ -4,15 +4,9 @@ theorems say what holds when a call returns, so they'd say little without this. 
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
 open RustM ControlFlow Error
+open proofs
 
 namespace audit
-
-theorem push_total {v : alloc.vec.Vec U8} {x : U8} (h : (Slice.val v).length + 1 ≤ Usize.max) :
-    ∃ r, alloc.vec.Vec.push v x = ok r := by
-  unfold alloc.vec.Vec.push rust_primitives.sequence.seq_push
-  dsimp only
-  rw [dif_pos (by simpa using h)]
-  exact ⟨_, by simp; rfl⟩
 
 theorem push_all_loop_total (bytes : Slice U8) : ∀ (n : Nat) (out : alloc.vec.Vec U8) (i : Usize),
     bytes.val.length - i.val = n → (Slice.val out).length + n ≤ Usize.max →

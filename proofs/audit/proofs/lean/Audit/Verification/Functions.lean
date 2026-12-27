@@ -1,78 +1,14 @@
 import Audit.Extraction
+import Common
 /-! What each Rust function in `src/audit_core.rs` computes, as lists of bytes.
 Each says: if the call returns, this is what it returned. (It can only fail to
 return by running out of address space.) -/
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
 open RustM ControlFlow Error
+open proofs
 
 namespace audit
-
-abbrev Bytes := List U8
-
-theorem bind_eq_ok' {α β : Type} {x : RustM α} {f : α → RustM β} {r : β} :
-    Std.bind x f = ok r ↔ ∃ a, x = ok a ∧ f a = ok r := by
-  constructor
-  · intro h
-    cases x with
-    | ret a => exact ⟨a, rfl, by simpa using h⟩
-    | vis i k => simp at h
-    | div => simp at h
-  · rintro ⟨a, rfl, h⟩; simpa using h
-
-theorem bind_eq_ok {α β : Type} {x : RustM α} {f : α → RustM β} {r : β} :
-    (x >>= f) = ok r ↔ ∃ a, x = ok a ∧ f a = ok r := bind_eq_ok'
-
-theorem usize_add {a b r : Usize} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have := UScalar.add_equiv a b; rw [h] at this; exact this.2.1
-theorem u64_add {a b r : U64} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have := UScalar.add_equiv a b; rw [h] at this; exact this.2.1
-theorem u8_add {a b r : U8} (h : a + b = ok r) : r.val = a.val + b.val := by
-  have := UScalar.add_equiv a b; rw [h] at this; exact this.2.1
-theorem usize_sub {a b r : Usize} (h : a - b = ok r) : a.val = r.val + b.val := by
-  have := UScalar.sub_equiv a b; rw [h] at this; exact this.2.1
-
-theorem push_ok {T : Type} {v r : alloc.vec.Vec T} {x : T} (h : alloc.vec.Vec.push v x = ok r) :
-    Slice.val r = Slice.val v ++ [x] := by
-  unfold alloc.vec.Vec.push rust_primitives.sequence.seq_push at h
-  obtain ⟨s, hs, h⟩ := bind_eq_ok.1 h
-  dsimp only at hs
-  split at hs
-  · have := RustM.ok_injective h; have := RustM.ok_injective hs; subst_vars; simp
-  · simp at hs
-
-theorem index_ok {T : Type} {s : Slice T} {i : Usize} {x : T} (h : Slice.index_usize s i = ok x) :
-    s.val[i.val]? = some x := by
-  unfold Slice.index_usize at h
-  rw [Slice.getElem?_Usize_eq] at h
-  split at h
-  · simp at h
-  · rename_i y hy; simp at h; rw [hy, h]
-
-theorem index_total {T : Type} {s : Slice T} {i : Usize} (h : i.val < s.val.length) :
-    Slice.index_usize s i = ok s.val[i.val] := by
-  unfold Slice.index_usize
-  rw [Slice.getElem?_Usize_eq, List.getElem?_eq_getElem h]
-
-theorem next_index {T : Type} {s : Slice T} {i : Usize} (h : i.val < s.val.length) :
-    ∃ j : Usize, i + 1#usize = ok j ∧ j.val = i.val + 1 := by
-  have hs := s.property
-  have := UScalar.add_equiv i 1#usize
-  cases hx : i + 1#usize with
-  | ret j => rw [hx] at this; exact ⟨j, rfl, by simpa using this.2.1⟩
-  | vis e k =>
-    rw [hx] at this; cases e
-    simp [UScalar.inBounds] at this; scalar_tac
-  | div => rw [hx] at this; simp at this
-
-theorem lt_len {T : Type} {s : Slice T} {i : Usize} : (i < Slice.len s) = (i.val < s.val.length) := by
-  simp [UScalar.lt_equiv]
-
-/-- One turn of a loop. -/
-theorem loop_cont {α β : Type} {body : α → RustM (ControlFlow α β)} {x y : α} (h : body x = ok (cont y)) :
-    loop body x = loop body y := by rw [loop, h]; simp
-theorem loop_done {α β : Type} {body : α → RustM (ControlFlow α β)} {x : α} {r : β} (h : body x = ok (done r)) :
-    loop body x = ok r := by rw [loop, h]; simp
 
 theorem push_all_loop_ok (bytes : Slice U8) : ∀ (n : Nat) (out r : alloc.vec.Vec U8) (i : Usize),
     bytes.val.length - i.val = n → i.val ≤ bytes.val.length → push_all_loop out bytes i = ok r →
@@ -276,50 +212,6 @@ theorem genesis_ok {tip : Tip} (h : genesis = ok tip) : tip.seq.val = 1 ∧
   refine ⟨by simp, ?_⟩
   rw [push_all_ok h2, empty_vec h0, as_slice_ok h1]; simp
 
-theorem subslice_ok {s r : Slice U8} {i j : Usize}
-    (h : rust_primitives.slice.slice_slice s i j = ok r) :
-    r.val = (s.val.drop i.val).take (j.val - i.val) ∧ i.val ≤ j.val ∧ j.val ≤ s.val.length := by
-  unfold rust_primitives.slice.slice_slice Slice.subslice at h
-  split at h
-  · rename_i hb
-    rw [← RustM.ok_injective h]; simp [List.slice] at *; exact hb
-  · simp at h
-
-theorem subslice_total {s : Slice U8} {i j : Usize} (h : i.val ≤ j.val ∧ j.val ≤ s.val.length) :
-    ∃ r, rust_primitives.slice.slice_slice s i j = ok r := by
-  unfold rust_primitives.slice.slice_slice Slice.subslice
-  rw [ite_eq_left (by simpa using h)]; exact ⟨_, rfl⟩
-
-/-- `&s[..j]` -/
-theorem upto_ok {s r : Slice U8} {j : Usize}
-    (h : core.Slice.Insts.CoreOpsIndexIndex.index
-      (core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice U8) s { «end» := j } = ok r) :
-    r.val = s.val.take j.val := by
-  unfold core.Slice.Insts.CoreOpsIndexIndex.index at h
-  obtain ⟨o, h0, h⟩ := bind_eq_ok.1 h
-  dsimp only [core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice] at h0
-  unfold core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice.get at h0
-  obtain ⟨n, h1, h0⟩ := bind_eq_ok.1 h0
-  split at h0
-  · obtain ⟨t, h2, h0⟩ := bind_eq_ok.1 h0
-    rw [← RustM.ok_injective h0] at h
-    dsimp only at h
-    rw [← RustM.ok_injective h]; simpa using (subslice_ok h2).1
-  · rw [← RustM.ok_injective h0] at h
-    dsimp only at h
-    simp [core.panicking.internal.panic] at h
-
-theorem upto_total {s : Slice U8} {j : Usize} (hj : j.val ≤ s.val.length) :
-    ∃ r, core.Slice.Insts.CoreOpsIndexIndex.index
-      (core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice U8) s { «end» := j } = ok r := by
-  obtain ⟨r, hr⟩ := subslice_total (s := s) (i := 0#usize) (j := j) ⟨by simp, hj⟩
-  refine ⟨r, ?_⟩
-  unfold core.Slice.Insts.CoreOpsIndexIndex.index
-  dsimp only [core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice]
-  unfold core.ops.range.RangeToUsize.Insts.CoreSliceIndexSliceIndexSliceSlice.get
-  have : j ≤ Slice.len s := by simpa [UScalar.le_equiv] using hj
-  simp only [rust_primitives.slice.slice_length, Std.bind_ok, this, ite_true, hr]
-
 theorem check_ok {M : Type} {I : Mac M} {m : M} {tip next : Tip} {line : Slice U8}
     (h : check I m tip line = ok (.Some next)) :
     74 ≤ line.val.length ∧ ∃ head : Slice U8, head.val = line.val.take (line.val.length - 74) ∧
@@ -390,48 +282,6 @@ theorem check_total {M : Type} {I : Mac M} {m : M} {tip next : Tip} {head : Slic
     hk, hhd]
   rw [h, Std.bind_ok]
   exact accept line
-
-theorem from_ok {s r : Slice U8} {i : Usize}
-    (h : core.Slice.Insts.CoreOpsIndexIndex.index
-      (core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexSliceSlice U8) s { start := i } = ok r) :
-    r.val = s.val.drop i.val := by
-  unfold core.Slice.Insts.CoreOpsIndexIndex.index at h
-  obtain ⟨o, h0, h⟩ := bind_eq_ok.1 h
-  dsimp only [core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexSliceSlice] at h0
-  unfold core.ops.range.RangeFromUsize.Insts.CoreSliceIndexSliceIndexSliceSlice.get at h0
-  obtain ⟨n, h1, h0⟩ := bind_eq_ok.1 h0
-  have h1 : n = Slice.len s := (RustM.ok_injective h1).symm
-  split at h0
-  · obtain ⟨t, h2, h0⟩ := bind_eq_ok.1 h0
-    rw [← RustM.ok_injective h0] at h
-    dsimp only at h
-    rw [← RustM.ok_injective h, (subslice_ok h2).1, h1]
-    simp
-  · rw [← RustM.ok_injective h0] at h
-    dsimp only at h
-    simp [core.panicking.internal.panic] at h
-
-theorem between_ok {s r : Slice U8} {i j : Usize}
-    (h : core.Slice.Insts.CoreOpsIndexIndex.index
-      (core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexSliceSlice U8) s { start := i, «end» := j } = ok r) :
-    r.val = (s.val.drop i.val).take (j.val - i.val) := by
-  unfold core.Slice.Insts.CoreOpsIndexIndex.index at h
-  obtain ⟨o, h0, h⟩ := bind_eq_ok.1 h
-  dsimp only [core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexSliceSlice] at h0
-  unfold core.ops.range.RangeUsize.Insts.CoreSliceIndexSliceIndexSliceSlice.get at h0
-  split at h0
-  · obtain ⟨n, h1, h0⟩ := bind_eq_ok.1 h0
-    split at h0
-    · obtain ⟨t, h2, h0⟩ := bind_eq_ok.1 h0
-      rw [← RustM.ok_injective h0] at h
-      dsimp only at h
-      rw [← RustM.ok_injective h, (subslice_ok h2).1]
-    · rw [← RustM.ok_injective h0] at h
-      dsimp only at h
-      simp [core.panicking.internal.panic] at h
-  · rw [← RustM.ok_injective h0] at h
-    dsimp only at h
-    simp [core.panicking.internal.panic] at h
 
 theorem resume_ok {line : Slice U8} {seq : U64} {tip : Tip} (h : resume line seq = ok (.Some tip)) :
     tip.seq.val = seq.val + 1 ∧
@@ -586,5 +436,13 @@ theorem add_ok {M : Type} {I : Mac M} {m : M} {l l' : Log} {body : Slice U8} {b 
     refine ⟨by rintro e; simp [e] at h3, ?_⟩
     rw [List.getLast_eq_getElem]; exact (List.getElem?_eq_some_iff.1 h3).2
   rw [← hlast, List.dropLast_append_getLast]
+
+theorem saved_ok {log : Log} (h : Log.saved log = ok true) : Slice.val log.pending = [] := by
+  have hl : Log.saved log = ok (decide (Slice.len log.pending = 0#usize)) := by
+    unfold Log.saved alloc.vec.Vec.is_empty
+    exact bind_eq_ok.2 ⟨Slice.len log.pending, rfl, rfl⟩
+  have h0 : Slice.len log.pending = 0#usize := of_decide_eq_true (RustM.ok_injective (hl.symm.trans h))
+  have := congrArg UScalar.val h0
+  exact List.length_eq_zero_iff.1 (by simpa using this)
 
 end audit

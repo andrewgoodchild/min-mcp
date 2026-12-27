@@ -12,6 +12,7 @@ mod caller;
 mod config;
 mod crypto;
 mod exec;
+mod gate_core;
 mod http_upstream;
 mod index;
 mod jq;
@@ -23,6 +24,7 @@ mod oauth;
 mod project;
 mod redirect;
 mod rmcp_serve;
+mod scope_core;
 mod secrets;
 mod spec;
 mod sync;
@@ -33,6 +35,7 @@ mod tls;
 // still frame JSON-RPC by hand; only the *server* side moved to rmcp.
 mod surface;
 mod upstream;
+mod write_core;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

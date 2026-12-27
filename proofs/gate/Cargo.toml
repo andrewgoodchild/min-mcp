@@ -1,0 +1,11 @@
+# The gate on its own, for the prover. Not published, and not built by min-mcp.
+[package]
+name = "gate"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/gate_core.rs"
+
+[workspace]

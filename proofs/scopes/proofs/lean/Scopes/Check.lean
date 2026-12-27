@@ -1,0 +1,4 @@
+import Scopes.Verification.Theorems
+
+#only_standard_axioms scopes.matches_exact scopes.allowed_exact scopes.nothing_granted_nothing_seen
+  scopes.more_scopes_never_hide scopes.order_does_not_matter

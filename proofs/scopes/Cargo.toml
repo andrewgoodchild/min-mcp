@@ -1,0 +1,11 @@
+# The scope rules on their own, for the prover. Not published, and not built by min-mcp.
+[package]
+name = "scopes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "../../src/scope_core.rs"
+
+[workspace]
