@@ -1160,6 +1160,17 @@ pub struct Config {
     /// whoever can rewrite the log can recompute it.
     #[serde(default)]
     pub log_hmac_key: Option<String>,
+    /// Log a `send` line before every tool call to an upstream, and refuse the call if the
+    /// line can't be written. Off, a call is logged once it is over, and goes
+    /// ahead when logging fails.
+    #[serde(default)]
+    pub log_before_send: bool,
+    /// Refuse to send a write again for this many seconds after sending the same
+    /// one (same tool, same arguments) if its outcome isn't known: still
+    /// running, timed out, cut off, or a 5xx. 0 (default) = off, and the agent
+    /// is only told to check before it retries. Kept in memory.
+    #[serde(default)]
+    pub lost_write_hold_s: u64,
     /// Fleet-wide token-bucket limits on tool calls. See [`RateLimits`].
     #[serde(default)]
     pub rate_limits: RateLimits,
@@ -1184,6 +1195,9 @@ pub struct Config {
     #[serde(skip)]
     overlay_index: HashMap<String, usize>,
 }
+
+/// The shortest `lost_write_hold_s`: well past the longest a call can take.
+const LOST_WRITE_HOLD_MIN_S: u64 = 600;
 
 /// Make one configured path relative to the config file's directory, in place.
 /// Absolute paths are left alone. Every path-valued config key goes through
@@ -1308,6 +1322,15 @@ impl Config {
                 "max_concurrent_calls {} exceeds the maximum {}",
                 self.max_concurrent_calls,
                 tokio::sync::Semaphore::MAX_PERMITS
+            );
+        }
+        if self.log_before_send && self.log_file.is_none() {
+            anyhow::bail!("log_before_send is set but log_file is not: there is nowhere to log, so every call would be refused");
+        }
+        if (1..LOST_WRITE_HOLD_MIN_S).contains(&self.lost_write_hold_s) {
+            anyhow::bail!(
+                "lost_write_hold_s must be 0 (off) or at least {LOST_WRITE_HOLD_MIN_S}: a shorter hold \
+                 can end while the call it is about is still running"
             );
         }
         if self.http.limits.max_body_bytes == 0 {

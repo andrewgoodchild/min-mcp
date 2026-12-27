@@ -202,4 +202,75 @@ theorem loop_search {body : Usize → RustM (ControlFlow Usize Bool)} {n : Nat} 
       · rw [e]; exact hp
       · exact hno k (by omega)
 
+theorem array_index_total {T : Type} {n : Usize} {a : Array T n} {i : Usize} (h : i.val < a.val.length) :
+    Array.index_usize a i = ok a.val[i.val] := by
+  unfold Array.index_usize
+  have : a[i]? = some a.val[i.val] := (List.getElem?_eq_getElem h : a.val[i.val]? = _)
+  rw [this]
+
+theorem new_nil {T : Type} : ∃ v : alloc.vec.Vec T, alloc.vec.Vec.new T = ok v ∧ Slice.val v = [] :=
+  ⟨Slice.new T, by unfold alloc.vec.Vec.new rust_primitives.sequence.seq_empty; exact Std.bind_ok _ _, rfl⟩
+
+/-- A vector is read as a slice. -/
+theorem deref_exact {T : Type} (v : alloc.vec.Vec T) :
+    ∃ s : Slice T, alloc.vec.Vec.Insts.CoreOpsDerefDerefSlice.deref v = ok s ∧ s.val = Slice.val v := ⟨v, rfl, rfl⟩
+
+theorem push_total {T : Type} {v : alloc.vec.Vec T} {x : T} (h : (Slice.val v).length + 1 ≤ Usize.max) :
+    ∃ r, alloc.vec.Vec.push v x = ok r := by
+  unfold alloc.vec.Vec.push rust_primitives.sequence.seq_push
+  dsimp only
+  rw [dite_eq_left (by simpa using h)]
+  exact ⟨_, by simp; rfl⟩
+
+theorem u64_add_total {a b : U64} (h : a.val + b.val ≤ U64.max) : ∃ r, a + b = ok r ∧ r.val = a.val + b.val := by
+  have := UScalar.add_equiv a b
+  cases hx : a + b with
+  | ret r => exact ⟨r, rfl, u64_add hx⟩
+  | vis e k => rw [hx] at this; cases e; simp [UScalar.inBounds] at this; scalar_tac
+  | div => rw [hx] at this; simp at this
+
+theorem u64_sub_total {a b : U64} (h : b.val ≤ a.val) : ∃ r, a - b = ok r ∧ r.val = a.val - b.val := by
+  have := UScalar.sub_equiv a b
+  cases hx : a - b with
+  | ret r => rw [hx] at this; exact ⟨r, rfl, by have := this.2.1; omega⟩
+  | vis e k => rw [hx] at this; cases e; have := this.2; omega
+  | div => rw [hx] at this; simp at this
+
+/-- A loop that copies the items of `s` that `p` picks. -/
+theorem loop_filter {T : Type} {s : Slice T} {p : T → Bool}
+    {body : alloc.vec.Vec T × Usize → RustM (ControlFlow (alloc.vec.Vec T × Usize) (alloc.vec.Vec T))}
+    (turn : ∀ (kept : alloc.vec.Vec T) (i : Usize) (h : i.val < s.val.length),
+      body (kept, i) = (do
+        let k ← if p s.val[i.val] then alloc.vec.Vec.push kept s.val[i.val] else ok kept
+        let j ← i + 1#usize
+        ok (cont (k, j))))
+    (last : ∀ (kept : alloc.vec.Vec T) (i : Usize), ¬ i.val < s.val.length → body (kept, i) = ok (done kept)) :
+    ∀ (n : Nat) (kept : alloc.vec.Vec T) (i : Usize), s.val.length - i.val = n →
+      (Slice.val kept).length + n ≤ Usize.max →
+      ∃ r, loop body (kept, i) = ok r ∧ Slice.val r = Slice.val kept ++ (s.val.drop i.val).filter p := by
+  intro n
+  induction n with
+  | zero =>
+    intro kept i hn _
+    exact ⟨kept, loop_done (last kept i (by omega)), by rw [List.drop_eq_nil_of_le (by omega)]; simp⟩
+  | succ n ih =>
+    intro kept i hn hs
+    have hlt : i.val < s.val.length := by omega
+    obtain ⟨j, hj, hjv⟩ := succ_total hlt s.property
+    have ht := turn kept i hlt
+    rw [List.drop_eq_getElem_cons hlt, List.filter_cons]
+    cases hp : p s.val[i.val] with
+    | false =>
+      rw [hp] at ht
+      simp only [Bool.false_eq_true, ite_false, Std.bind_ok, hj] at ht
+      obtain ⟨r, hr, hv⟩ := ih kept j (by omega) (by omega)
+      exact ⟨r, by rw [loop_cont ht, hr], by rw [hv, hjv]; simp⟩
+    | true =>
+      obtain ⟨o, ho⟩ := push_total (v := kept) (x := s.val[i.val]) (by omega)
+      rw [hp] at ht
+      simp only [ite_true, ho, Std.bind_ok, hj] at ht
+      have hov : Slice.val o = Slice.val kept ++ [s.val[i.val]] := push_ok ho
+      obtain ⟨r, hr, hv⟩ := ih o j (by omega) (by rw [hov, List.length_append, List.length_singleton]; omega)
+      exact ⟨r, by rw [loop_cont ht, hr], by rw [hv, hjv, hov]; simp⟩
+
 end proofs

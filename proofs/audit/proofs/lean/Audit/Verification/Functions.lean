@@ -437,4 +437,12 @@ theorem add_ok {M : Type} {I : Mac M} {m : M} {l l' : Log} {body : Slice U8} {b 
     rw [List.getLast_eq_getElem]; exact (List.getElem?_eq_some_iff.1 h3).2
   rw [← hlast, List.dropLast_append_getLast]
 
+theorem saved_ok {log : Log} (h : Log.saved log = ok true) : Slice.val log.pending = [] := by
+  have hl : Log.saved log = ok (decide (Slice.len log.pending = 0#usize)) := by
+    unfold Log.saved alloc.vec.Vec.is_empty
+    exact bind_eq_ok.2 ⟨Slice.len log.pending, rfl, rfl⟩
+  have h0 : Slice.len log.pending = 0#usize := of_decide_eq_true (RustM.ok_injective (hl.symm.trans h))
+  have := congrArg UScalar.val h0
+  exact List.length_eq_zero_iff.1 (by simpa using this)
+
 end audit

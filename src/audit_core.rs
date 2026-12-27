@@ -139,6 +139,11 @@ impl Log {
         true
     }
 
+    /// Is every line that was added in the file, whole?
+    pub fn saved(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// The file took the first `n` bytes of `pending`.
     pub fn wrote(&mut self, n: usize) {
         let mut rest = Vec::new();

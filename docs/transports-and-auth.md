@@ -498,6 +498,35 @@ line carries `ts_ms`, `event`, and `caller` (the subject, or `anonymous`); a
 `latency_ms`, and `result_bytes`. Arguments are deliberately never logged: they
 carry customer data and injected secrets.
 
+### Calls that may have happened
+
+A write that times out may have gone through. The agent is told so, and told to check before
+it tries again, but nothing makes it. Two settings do:
+
+```yaml
+lost_write_hold_s: 3600   # don't send the same write again for an hour
+log_before_send: true     # no tool call leaves without a line in the log
+log_file: audit.ndjson
+```
+
+**`lost_write_hold_s`** holds a write from the moment it is sent until its outcome is known. The
+same tool with the same arguments, from any caller, is refused meanwhile with `WRITE_IN_DOUBT`.
+Any answer below 500 settles it. A timeout, a lost connection, a client that hung up, and a 5xx
+don't: a gateway also sends a 502 or 504 for a request that went through. An upstream that can't be
+reached at all counts as unknown too. Reads, and writes with other arguments, aren't affected.
+What counts as a read is the upstream's own word for it: a `GET`, or `readOnlyHint: true`.
+
+An identical write that is meant to happen twice, such as "add one", has to wait for the first
+one's answer. If it is lost, it has to wait for the hold to end. The held writes are in memory, so
+a restart forgets them, and copies of min-mcp don't share them.
+
+**`log_before_send`** writes a `send` line, with the tool, the caller and with `log_hmac_key` the
+`args_mac`, before each tool call to an upstream and each further page of one. If the line can't be
+written, the call isn't sent. Reading a resource or a prompt isn't a tool call. The `call` line still follows with how it went, so a `send` with no `call` after it is a
+call that was cut off. It doesn't wait for the disk to survive a power cut.
+
+The code that decides what is held is [formally proved](../proofs/README.md).
+
 ### Tamper evidence (`log_hmac_key`)
 
 The audit log says who called what. On its own it is a text file: anyone who can

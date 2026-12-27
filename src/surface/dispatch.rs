@@ -232,7 +232,18 @@ impl Surface {
                 // far more than the upstream work it exists to bound.
                 let called = {
                     let _slot = self.upstream_slot().await;
-                    self.upstreams[idx].call_tool_reach(&original_name, call_args, &extra_headers, meta, deadline).await
+                    let sending = match self.before_send(caller, &t, &call_args, args_mac.as_deref()) {
+                        Ok(s) => s,
+                        Err(refusal) => {
+                            if was_probe {
+                                lock(&self.breakers).entry(tool_id.to_string()).or_default().abandon_probe();
+                            }
+                            return not_sent(refusal);
+                        }
+                    };
+                    let called = self.upstreams[idx].call_tool(&original_name, call_args, &extra_headers, meta, deadline).await;
+                    self.sent(sending, called.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
+                    called
                 };
                 if called.is_err() {
                     reach = Reach::NoAnswer;
@@ -297,7 +308,7 @@ impl Surface {
             if let Some(p) = paginate {
                 if !is_error {
                     let (merged, partial) = self
-                        .paginate(caller, idx, &original_name, arguments, header_templates, meta, result, p, deadline)
+                        .paginate(caller, &t, args_mac.as_deref(), arguments, header_templates, meta, result, p, deadline)
                         .await?;
                     result = merged;
                     partial_pages = partial;
@@ -519,8 +530,8 @@ impl Surface {
     async fn paginate(
         &self,
         caller: &Caller,
-        idx: usize,
-        name: &str,
+        t: &ToolDef,
+        args_mac: Option<&str>,
         mut args: Value,
         templates: &[(String, SecretString)],
         meta: Option<&Map<String, Value>>,
@@ -528,6 +539,7 @@ impl Surface {
         p: &crate::config::Paginate,
         deadline: Option<std::time::Duration>,
     ) -> Result<(Value, bool)> {
+        let idx = t.upstream_idx;
         // Parse each page's payload exactly once and carry it forward.
         let from_spec = matches!(self.upstreams[idx], crate::backend::Backend::Spec(_));
         let mut payload = result_payload(&first, from_spec);
@@ -568,7 +580,14 @@ impl Surface {
             // pagination and surfaces on the merged (partial) result instead.
             let paged = {
                 let _slot = self.upstream_slot().await;
-                self.upstreams[idx].call_tool(name, args.clone(), &headers, meta, deadline).await
+                match self.before_send(caller, t, &args, args_mac) {
+                    Ok(sending) => {
+                        let r = self.upstreams[idx].call_tool(&t.name, args.clone(), &headers, meta, deadline).await;
+                        self.sent(sending, r.as_ref().map_or(Reach::NoAnswer, |(_, r)| *r));
+                        r.map(|(r, _)| r)
+                    }
+                    Err(refusal) => Ok(refusal), // an error result: stops here, as any other
+                }
             };
             let next = match paged {
                 Ok(n) if !n.get("isError").and_then(Value::as_bool).unwrap_or(false) => n,
@@ -616,7 +635,7 @@ impl Surface {
             }
         }
         let partial = stopped.is_some();
-        self.log_event(caller, "paginate", json!({"tool": name, "pages": pages, "items": count, "partial": partial}));
+        self.log_event(caller, "paginate", json!({"tool": t.name, "pages": pages, "items": count, "partial": partial}));
         Ok((merged, partial))
     }
 

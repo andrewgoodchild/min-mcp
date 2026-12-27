@@ -9,6 +9,7 @@ translate them to [Lean](https://lean-lang.org), and Lean checks the theorems.
 |---|---|---|
 | [`audit_core.rs`](../src/audit_core.rs) | what goes in a signed audit log, and which logs `audit-verify` accepts | [`audit/`](audit/proofs/lean/Audit/Verification/Theorems.lean) |
 | [`scope_core.rs`](../src/scope_core.rs) | which tools a caller's scopes grant | [`scopes/`](scopes/proofs/lean/Scopes/Verification/Theorems.lean) |
+| [`write_core.rs`](../src/write_core.rs) | which writes may not be sent again yet (`lost_write_hold_s`) | [`writes/`](writes/proofs/lean/Writes/Verification/Theorems.lean) |
 
 ## The audit log
 
@@ -21,6 +22,7 @@ restarts:
 | `cut_log_passes` | So does any part of it cut at a line's end, such as what a crash leaves. |
 | `passing_log_was_not_altered` | A log that passes is, byte for byte, the first so many lines min-mcp wrote. Nothing was changed, inserted, moved, or removed from the middle. |
 | `passing_log_is_true` | The two together: what a passing log says was recorded is what min-mcp was asked to record. |
+| `saved_means_in_the_file` | Once `saved` says yes, the file holds every line recorded, whole. This is what a call waits for under `log_before_send`. |
 | `refused_changes_nothing` | Text that isn't one line ending in a brace is refused, with no trace. |
 | `recording_returns` | Recording a line never panics or hangs, as long as it fits in memory. |
 
@@ -34,8 +36,10 @@ Not proved:
   copied it could put it in the place of the line that then took its number, though every line
   after that would fail.
 - **The code around the core**, in `audit_chain.rs`: files, JSON, the key, splitting a file into
-  lines, and removing an unfinished last line. It is tested. Nor that every call is logged:
-  a call is logged after it is sent, and goes ahead if logging fails.
+  lines, and removing an unfinished last line. It is tested. "In the file" means handed to the
+  operating system, not that a disk survives losing power.
+- **That every call is logged.** By default a call is logged once it is over, and goes ahead if
+  logging fails. Under `log_before_send` it is logged first or not sent, which is tested.
 
 ## Scopes
 
@@ -53,6 +57,30 @@ Not proved: that the caller's scopes are the right ones (that is authentication)
 to a tool asks this question, and that the adapter in `config.rs` reads the lists it is given,
 which is one line of indexing for each method. Under `scopes.report_only` the answer is logged
 and not enforced.
+
+## Lost writes
+
+For any writes, overlapping in any way, answered or not, and however much time goes by:
+
+| Theorem | In words |
+|---|---|
+| `never_sent_again` | If the same write was sent twice, then in between, the outcome of the first became known or its whole hold went by. |
+| `numbers_are_unique` | No two sent writes share a number, so an outcome can't release the wrong one. |
+| `held_for_a_reason` | A write is only refused as already sent if the same one was, its outcome isn't known, and its hold isn't over. |
+| `settled_is_released` | Once a write's outcome is known, it no longer holds anything back. |
+| `begin_returns`, `settle_returns` | Both always answer: no panic, no endless loop. |
+
+Not proved:
+
+- **That two different writes never share a key**, a SHA-256 of the tool and its arguments. If they
+  did, one would be held back that needn't be.
+- **What counts as a known outcome**, and that every call asks first. Both are in
+  `surface/sending.rs` and `backend.rs`, and tested. An answer below 500 settles a write. So does
+  an MCP server's answer, error or not.
+- **Anything past this process.** The held writes are in memory: a restart forgets them, and two
+  copies of min-mcp don't know of each other's. Nor can it know of a repeat that a client, a
+  gateway or the upstream makes itself. An HTTP MCP server that answers 404 to say it has forgotten the
+  session gets the call once more, as MCP asks: it didn't take the first.
 
 ## What you trust
 

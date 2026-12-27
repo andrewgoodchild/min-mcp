@@ -103,7 +103,7 @@ WORKFLOW_FAILED: {
   `GET`, or `readOnlyHint`); anything else is assumed to write.
 - `failed_step.outcome` is `not_run` (refused locally — rate limit, preflight,
   breaker — so nothing was sent), `failed` (the upstream answered with an
-  error), or `unknown` (sent, no answer — a timeout or transport failure — so it
+  error), or `unknown` (sent, no answer or a 5xx, so it
   may have taken effect).
 - `fix` says a re-run is safe only when no earlier step wrote and the failed
   step is not an unanswered write.
