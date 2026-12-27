@@ -82,9 +82,10 @@ impl Chain {
     pub fn stamp(&mut self, line: &mut Value) {
         let seq = self.next_seq;
         if let Some(obj) = line.as_object_mut() {
+            obj.remove("mac"); // so that ours is the last field, where `verify` looks
             obj.insert("seq".into(), Value::from(seq));
         }
-        let mac = mac_for(&self.key, &self.prev_mac, seq, line);
+        let mac = mac_for(&self.key, &self.prev_mac, seq, &line.to_string());
         if let Some(obj) = line.as_object_mut() {
             obj.insert("mac".into(), Value::from(mac.clone()));
         }
@@ -119,23 +120,23 @@ fn last_line(path: &str) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// The MAC of one line: HMAC-SHA256 over the previous MAC, the sequence number,
-/// and the line's content with `mac` removed.
+/// and `body`, the line's text without its `mac` field.
 ///
 /// `mac` is excluded because it is the output; `seq` is covered explicitly as
 /// well as being in the body, so a line cannot be moved to another position
 /// without breaking.
-fn mac_for(key: &ring::hmac::Key, prev: &str, seq: u64, line: &Value) -> String {
-    hex(ring::hmac::sign(key, signed_payload(prev, seq, line).as_bytes()).as_ref())
+fn mac_for(key: &ring::hmac::Key, prev: &str, seq: u64, body: &str) -> String {
+    hex(ring::hmac::sign(key, format!("{prev}\u{1f}{seq}\u{1f}{body}").as_bytes()).as_ref())
 }
 
-fn signed_payload(prev: &str, seq: u64, line: &Value) -> String {
-    let mut body = line.clone();
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("mac");
-    }
-    // serde_json with `preserve_order` keeps insertion order, so a line
-    // re-serialised from the file hashes identically to the one written.
-    format!("{prev}\u{1f}{seq}\u{1f}{body}")
+/// The text that a line's MAC covers, given the line as it stands in the file.
+/// None if the line does not end with exactly this `mac`, as `stamp` leaves it.
+///
+/// Text and not parsed JSON: a parser drops what a reader of the file still
+/// sees. Given `"caller":"alice","caller":"mallory"` it keeps mallory, so a MAC
+/// over what it kept would pass a line that anyone reading takes for alice's.
+fn signed_body(line: &str, mac: &str) -> Option<String> {
+    Some(format!("{}}}", line.strip_suffix(&format!(r#","mac":"{mac}"}}"#))?))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -144,12 +145,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    let nibble = |b: &u8| (*b as char).to_digit(16).map(|d| d as u8);
-    let pair = |p: &[u8]| Some(nibble(p.first()?)? << 4 | nibble(p.get(1)?)?);
-    s.as_bytes().chunks(2).map(pair).collect()
 }
 
 /// Domain separation for the argument digest: its key is derived from
@@ -236,8 +231,11 @@ pub fn verify(path: &str, secret: &str) -> Result<Verdict> {
             failures.push((n, format!("sequence jumped: expected {expect_seq}, found {seq}")));
             break;
         }
-        let payload = signed_payload(&prev, seq, &v);
-        let genuine = unhex(&mac).is_some_and(|tag| ring::hmac::verify(&key, payload.as_bytes(), &tag).is_ok());
+        // Only space around a line is let through, such as a copy's CRLF.
+        let genuine = std::str::from_utf8(raw.trim_ascii())
+            .ok()
+            .and_then(|line| signed_body(line, &mac))
+            .is_some_and(|body| mac_for(&key, &prev, seq, &body) == mac);
         if !genuine {
             failures.push((n, "MAC does not match — this line was altered, or the one before it was".into()));
             break;
@@ -254,6 +252,12 @@ mod tests {
     use serde_json::json;
 
     const KEY: &str = "audit-key";
+
+    /// Two lines as 0.5.0 wrote them, with what JSON has several spellings for.
+    const EARLIER: &str = concat!(
+        "{\"ts_ms\":1,\"event\":\"call\",\"caller\":\"zoë \\\"z\\\" \\\\ /\\t\\u0001\u{7f}\u{2028}\",\"ratio\":0.1,\"big\":1e+300,\"n\":-0.0,\"none\":null,\"seq\":1,\"mac\":\"cb5578344b66f885d1dc43d6d921602ebd2b0e82506a65f90815da421b1d33aa\"}\n",
+        "{\"ts_ms\":2,\"event\":\"call\",\"caller\":\"alice\",\"steps\":[{\"tool\":\"a/b\",\"ok\":true},[]],\"empty\":{},\"seq\":2,\"mac\":\"f9a1ea9b0b536b6399f4d711d8cf4ff6f06c6532c02fc9d5db696d53f59942c2\"}\n",
+    );
 
     fn tmp(name: &str) -> String {
         let p = std::env::temp_dir().join(format!("minmcp-chain-{}-{name}.ndjson", std::process::id()));
@@ -311,6 +315,40 @@ mod tests {
         let v = verify(&path, KEY).unwrap();
         assert!(!v.ok(), "an altered line must not verify");
         assert_eq!(v.failures[0].0, 3, "the break should point at the altered line (1-based)");
+    }
+
+    #[test]
+    fn text_a_json_parser_would_ignore_is_still_an_alteration() {
+        // Each edit leaves the parsed line as it was, and changes what a person,
+        // grep, or a parser that keeps the first of two equal keys gets from it.
+        let path = write_log("ignored-by-parsers", 3);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        let mac = &line[line.find(r#","mac""#).unwrap()..line.len() - 1];
+        let caller = r#""caller":"alice""#;
+        for edited in [
+            line.replace(caller, &format!(r#""caller":"bob",{caller}"#)),
+            line.replace(caller, r#""caller":"\u0061lice""#),
+            line.replace(caller, r#""caller": "alice""#),
+            // `mac` moved to the front
+            format!("{{{},{}}}", &mac[1..], &line[1..line.len() - 1 - mac.len()]),
+            line.replace(mac, &mac.to_uppercase().replace("MAC", "mac")),
+        ] {
+            assert_ne!(edited, line);
+            std::fs::write(&path, text.replace(line, &edited)).unwrap();
+            let v = verify(&path, KEY).unwrap();
+            assert_eq!(v.failures.first().map(|f| f.0), Some(2), "passed: {edited}");
+        }
+    }
+
+    #[test]
+    fn a_log_written_by_an_earlier_version_still_verifies() {
+        let path = tmp("earlier-version");
+        std::fs::write(&path, EARLIER).unwrap();
+        let v = verify(&path, KEY).unwrap();
+        assert!(v.ok(), "{:?}", v.failures);
+        std::fs::write(&path, EARLIER.replace('\n', "\r\n")).unwrap();
+        assert!(verify(&path, KEY).unwrap().ok(), "nor does a copy with CRLF line ends break it");
     }
 
     #[test]

@@ -58,6 +58,10 @@ All notable changes to min-mcp. Format loosely follows
 - **Audit lines are written in chain order.** Two concurrent calls could swap lines in the file,
   which `audit-verify` reports as tampering. It also gives the file's real line numbers, and
   neither it nor a restart reads the whole log into memory.
+- **`audit-verify` checks the text of each line, not only what it parses to.** A second field of
+  the same name slipped in before the real one (`"caller":"alice","caller":"mallory"`) passed,
+  because a JSON parser keeps the last, while a person, `grep` or another parser reads the
+  first. Logs already written verify as before.
 - **Dependencies**: `url`, `serde_json`, `rustls`, `pin-project-lite` and others, clearing the
   advisories and yanked releases that had `cargo audit` failing.
 - Resolved secrets are held as secrets in more places, cached reads are keyed by a digest of
