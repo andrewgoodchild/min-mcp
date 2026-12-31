@@ -6,6 +6,14 @@ All notable changes to min-mcp. Format loosely follows
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-31
+
+### Changed
+
+- `authored_sha` pins need renewing on operations that now have `header_params` or a file in
+  their body: run `minmcp map` for the new value. Others keep the fingerprint they had. Until
+  then the overlay still applies, with the usual "changed" warning.
+
 ### Added
 
 - **`lost_write_confirm`**: ask the person at the client whether to send a held write again,
@@ -24,12 +32,6 @@ All notable changes to min-mcp. Format loosely follows
 - **`subscriptions/listen`** in passthrough mode: a 2026-07-28 client that asks is told when the
   tools change, without having to send a request first. A 2026-07-28 client that did not ask is no longer
   sent the notification, as that version requires.
-
-### Changed
-
-- `authored_sha` pins need renewing on operations that now have `header_params` or a file in
-  their body: run `minmcp map` for the new value. Others keep the fingerprint they had. Until
-  then the overlay still applies, with the usual "changed" warning.
 
 ### Fixed
 
