@@ -32,6 +32,9 @@ All notable changes to min-mcp. Format loosely follows
 
 - **A binary response from a spec upstream is no longer garbled.** Images, audio and other files
   come back as MCP content blocks, up to 3 MiB; larger ones are left out and the result says so.
+- **Nullable fields are listed as nullable.** OpenAPI 3.0's `nullable: true` means nothing in JSON
+  Schema, so a client that validates arguments could refuse a `null` the API accepts. It is now
+  stated as `"type": ["string", "null"]` or the like. `authored_sha` pins are not affected.
 - **Operations without a request body had `"body": null` in their input schema**, which is not valid
   JSON Schema. It is now left out. A `POST`, `PUT` or `PATCH` body the spec declares without a
   schema is no longer listed as `null` either.

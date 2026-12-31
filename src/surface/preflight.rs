@@ -84,7 +84,7 @@ pub(super) fn preflight_walk(container: &Value, args: &Value, prefix: &str) -> O
                 return structured_field_error(container, name, &path, "invalid_enum_value");
             }
         }
-        if pschema.get("type").and_then(Value::as_str) == Some("object") {
+        if sole_type(pschema) == Some("object") {
             if let Some(inner) = preflight_walk(pschema, v, &path) {
                 if v.is_object() {
                     return Some(inner);
@@ -111,7 +111,7 @@ pub(super) fn decode_stringified(schema: &Value, args: &mut Value) {
     };
     for (name, pschema) in props {
         let Some(val) = args.get_mut(name) else { continue };
-        let declared = pschema.get("type").and_then(Value::as_str);
+        let declared = sole_type(pschema);
         if let (Some(text), Some("object" | "array")) = (val.as_str(), declared) {
             match serde_json::from_str::<Value>(text) {
                 Ok(parsed) if parsed.is_object() && declared == Some("object") => *val = parsed,
@@ -139,9 +139,21 @@ fn enum_value_matches(allowed: &Value, got: &Value) -> bool {
     }
 }
 
+/// The one type a schema declares, null aside: `"object"` and
+/// `["object", "null"]` both say object.
+fn sole_type(pschema: &Value) -> Option<&str> {
+    match pschema.get("type")? {
+        Value::Array(types) => {
+            let mut named = types.iter().filter_map(Value::as_str).filter(|t| *t != "null");
+            named.next().filter(|_| named.next().is_none())
+        }
+        ty => ty.as_str(),
+    }
+}
+
 /// Does this property schema explicitly admit null? (OpenAPI 3.0
-/// `nullable: true`, a JSON-Schema `type` array containing "null", or an enum
-/// listing null.)
+/// `nullable: true`, a JSON-Schema `type` array containing "null", an enum
+/// listing null, or a null branch.)
 fn null_allowed(pschema: &Value) -> bool {
     if pschema.get("nullable").and_then(Value::as_bool) == Some(true) {
         return true;
@@ -150,6 +162,10 @@ fn null_allowed(pschema: &Value) -> bool {
         if types.iter().any(|t| t.as_str() == Some("null")) {
             return true;
         }
+    }
+    let branches = ["anyOf", "oneOf"].iter().filter_map(|k| pschema.get(*k)?.as_array()).flatten();
+    if branches.into_iter().any(|b| b.get("type").and_then(Value::as_str) == Some("null") || null_allowed(b)) {
+        return true;
     }
     pschema
         .get("enum")

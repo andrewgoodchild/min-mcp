@@ -8,7 +8,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_minmcp");
+mod common;
+use common::BIN;
+
 const VERSION: &str = "2026-07-28";
 
 fn meta() -> Value {
@@ -80,11 +82,6 @@ fn stdio_serves_a_client_that_never_initializes() {
 #[cfg(unix)]
 mod http {
     use super::*;
-    use std::net::TcpListener;
-
-    fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-    }
 
     /// POST one modern request; returns (status, JSON-RPC message).
     fn post(port: u16, method: &str, params: Value, name: Option<&str>) -> (u16, Value) {
@@ -107,26 +104,10 @@ mod http {
         (status.trim().parse().unwrap(), serde_json::from_str(json_text.trim()).unwrap_or(Value::Null))
     }
 
-    fn wait_for(port: u16) {
-        for _ in 0..200 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        panic!("server never listened");
-    }
-
     #[test]
     fn http_serves_a_client_that_never_initializes() {
-        let port = free_port();
-        let mut server = Command::new(BIN)
-            .args(["serve", "--config", "bench/bigapi.yaml", "--http", &format!("127.0.0.1:{port}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn");
-        wait_for(port);
+        let server = common::HttpServer::start("127.0.0.1", &["--config", "bench/bigapi.yaml"]);
+        let port = server.port;
 
         let (status, discover) = post(port, "server/discover", json!({}), None);
         assert_eq!(status, 200, "{discover}");
@@ -145,9 +126,6 @@ mod http {
         let (status, mismatch) = post(port, "tools/call", args, Some("call_tool"));
         assert_eq!(status, 400, "{mismatch}");
         assert_eq!(mismatch["error"]["code"], -32020);
-
-        let _ = server.kill();
-        let _ = server.wait();
     }
 }
 
@@ -279,22 +257,10 @@ mod listen {
 
     #[test]
     fn it_works_over_http() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut server = Command::new(BIN)
-            .args(["serve", "--config", CONFIG, "--http", &format!("127.0.0.1:{port}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        for _ in 0..200 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        let mut server = common::HttpServer::start("127.0.0.1", &["--config", CONFIG]);
         let body = frame(7, "subscriptions/listen", json!({"notifications": {"toolsListChanged": true}})).to_string();
         let mut curl = Command::new("curl")
-            .args(["-sN", "--max-time", "15", "-X", "POST", &format!("http://127.0.0.1:{port}/"), "-d", &body])
+            .args(["-sN", "--max-time", "15", "-X", "POST", &server.url(), "-d", &body])
             .args(["-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream"])
             .args(["-H", &format!("MCP-Protocol-Version: {VERSION}"), "-H", "Mcp-Method: subscriptions/listen"])
             .stdout(Stdio::piped())
@@ -310,8 +276,8 @@ mod listen {
         assert_eq!(message()["method"], "notifications/subscriptions/acknowledged");
         is_the_notice(&message(), 7);
         // Still listening when the server is asked to stop.
-        assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
-        leaves_at_once(&mut server);
+        server.sigterm();
+        assert!(server.exited(Duration::from_secs(3)).is_some(), "still running 3 s after it was told to go");
         let _ = curl.kill();
         let _ = curl.wait();
     }

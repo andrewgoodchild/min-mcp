@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_minmcp");
+mod common;
+use common::BIN;
 
 /// An API with one write, which loses its first answer: a 504, then 200s.
 /// Returns the config that fronts it, and the count of what it got.
@@ -171,20 +172,11 @@ fn an_older_client_is_asked_while_the_call_waits() {
 #[test]
 fn an_older_client_is_asked_over_http_too() {
     let (config, hits) = api("http");
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let at = format!("127.0.0.1:{port}");
-    let serve = ["serve", "--config", config.to_str().unwrap(), "--http", &at];
-    let _server = Server(Command::new(BIN).args(serve).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-    for _ in 0..200 {
-        if std::net::TcpStream::connect(&at).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    let server = common::HttpServer::start("127.0.0.1", &["--config", config.to_str().unwrap()]);
     // each POST is its own curl, whose output is read as it comes
     let post = |m: &Value, session: &str| {
         let mut curl = Command::new("curl")
-            .args(["-sN", "-i", "--max-time", "20", &format!("http://{at}/"), "-d", &m.to_string()])
+            .args(["-sN", "-i", "--max-time", "20", &server.url(), "-d", &m.to_string()])
             .args(["-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream"])
             .args(["-H", "MCP-Protocol-Version: 2025-06-18", "-H", &format!("Mcp-Session-Id: {session}")])
             .stdout(Stdio::piped())

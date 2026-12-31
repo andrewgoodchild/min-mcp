@@ -54,7 +54,7 @@ impl Surface {
                     Some(sha) => sha.clone(),
                     None => {
                         let up = self.upstreams.get(t.upstream_idx);
-                        let schema = up.map_or(std::borrow::Cow::Borrowed(&resolved), |b| b.pinned_schema(&resolved));
+                        let schema = up.map_or(std::borrow::Cow::Borrowed(&resolved), |b| b.pinned_schema(&t.name, &resolved));
                         tool_fingerprint(&t.description, &schema)
                     }
                 };
