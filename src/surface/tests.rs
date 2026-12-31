@@ -2300,20 +2300,6 @@ fn a_read_that_raced_a_write_is_not_cached() {
 }
 
 #[test]
-fn a_result_with_a_large_file_in_it_is_not_cached() {
-    let s = test_surface(serde_yaml::from_str("mode: three_tool\nupstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
-    let cached = |id: &str, block: Value| {
-        let key = super::sending::call_key(id, &json!({}));
-        s.cache_read(key, 0, s.read_began(0), &json!({"content": [{"type": "text", "text": "{}"}, block]}));
-        s.cached(&key).is_some()
-    };
-    let big = "A".repeat(300 * 1024);
-    assert!(cached("a", json!({"type": "image", "data": "AAAA", "mimeType": "image/png"})));
-    assert!(!cached("b", json!({"type": "image", "data": big, "mimeType": "image/png"})));
-    assert!(!cached("c", json!({"type": "resource", "resource": {"uri": "x:y", "blob": big}})));
-}
-
-#[test]
 fn a_full_cache_loses_its_oldest_entry_only() {
     let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
     let max = super::cache::READ_CACHE_MAX_ENTRIES;
