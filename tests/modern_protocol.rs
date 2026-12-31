@@ -222,6 +222,36 @@ mod listen {
         let _ = child.wait();
     }
 
+    /// Both transports wait for requests in flight before they leave, and this
+    /// one would otherwise be in flight for ever.
+    fn leaves_at_once(child: &mut std::process::Child) {
+        let asked = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if asked.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                panic!("still running 3 s after it was told to go");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_open_subscription_does_not_hold_up_the_exit() {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--config", CONFIG])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let rx = lines_of(child.stdout.take().unwrap());
+        writeln!(stdin, "{}", frame(1, "subscriptions/listen", json!({"notifications": {"toolsListChanged": true}}))).unwrap();
+        assert_eq!(next(&rx)["method"], "notifications/subscriptions/acknowledged");
+        drop(stdin);
+        leaves_at_once(&mut child);
+    }
+
     #[test]
     fn a_client_that_did_not_ask_is_not_told() {
         let mut child = Command::new(BIN)
@@ -279,10 +309,11 @@ mod listen {
         };
         assert_eq!(message()["method"], "notifications/subscriptions/acknowledged");
         is_the_notice(&message(), 7);
+        // Still listening when the server is asked to stop.
+        assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
+        leaves_at_once(&mut server);
         let _ = curl.kill();
         let _ = curl.wait();
-        let _ = server.kill();
-        let _ = server.wait();
     }
 }
 
