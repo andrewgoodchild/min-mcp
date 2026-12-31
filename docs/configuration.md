@@ -133,9 +133,38 @@ upstreams:
                                  # this envelope, compacting is safe) | raw
 ```
 
-Request bodies are encoded from the spec's declared media type (form vs JSON);
-agent-supplied path params are strictly segment-encoded so they can't escape their
+Agent-supplied path params are strictly segment-encoded so they can't escape their
 endpoint.
+
+### Request bodies and files
+
+A request body is sent as the media type the spec declares: JSON, a form, a
+`multipart/form-data` upload, or for something like `application/octet-stream`, the
+bytes themselves. Where the spec declares a file, the agent gives text as a plain
+string, or binary data as an object:
+
+```json
+{"body": {"purpose": "logo", "file": {"base64": "iVBORw0…", "filename": "logo.png", "content_type": "image/png"}}}
+```
+
+A plain string is always sent as it stands, never guessed to be base64. min-mcp does not
+open file paths: a path is just text to it.
+
+A response that isn't text comes back as an MCP image, audio or embedded resource block,
+after the usual `{status, body, truncated}` text. Over 3 MiB it is left out, and the
+text says so. Response overlays (`response:`) and `fields` shape JSON and don't touch it.
+
+### Header parameters
+
+Headers the spec declares as parameters are offered to the agent as `header_params`, next to
+`path_params` and `query_params`. It can't send any other header. These are left out:
+
+- any header this upstream's `headers:` or a tool's [overlay `headers`](overlays.md#headers--per-operation-request-headers-spec-upstreams)
+  sends. Set one there to keep it from the agent;
+- the header of an `apiKey` security scheme in the spec, and `Authorization`;
+- `Accept`, `Content-Type`, `Cookie`, `User-Agent` and the headers of the connection itself.
+
+Cookie parameters are never offered; send them with `headers:`.
 
 ## Filters
 

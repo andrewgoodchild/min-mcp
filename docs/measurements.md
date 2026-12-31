@@ -16,8 +16,8 @@ No network, no credentials, no model:
 ```
 | spec                        | tools    | raw tokens | minified | compression |
 |-----------------------------|----------|-----------:|---------:|------------:|
-| acme-store (bundled, 4 ops) | 4 → 3    |        498 |      442 |          1× |
-| bigapi (bundled, 120 ops)   | 120 → 3  |     17,350 |      442 |         39× |
+| acme-store (bundled, 4 ops) | 4 → 3    |        492 |      442 |          1× |
+| bigapi (bundled, 120 ops)   | 120 → 3  |     17,110 |      442 |         39× |
 ```
 
 The same assertions run in CI as `tests/compression.rs`, so the headline can't

@@ -180,7 +180,7 @@ Everything below runs from the repo root. See it work on the bundled
 
 ```sh
 ./target/release/minmcp inspect --config bench/bigapi.yaml
-# 120 upstream tools → 3 surface tools; ~17,350 tokens of definitions → ~442
+# 120 upstream tools → 3 surface tools; ~17,110 tokens of definitions → ~442
 ```
 
 Explore that surface without an agent — the CLI mirrors the three tools:

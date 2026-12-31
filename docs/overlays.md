@@ -238,7 +238,8 @@ Values resolve in two phases: **`${ENV}` at load** (fail-loud, keeps secrets out
 of config), and **generators on every call** — `{{uuid}}`, `{{now}}` / `{{now_ms}}`
 (unix epoch), `{{iso8601}}` (UTC), and `{{hash}}` (a stable key derived from the
 request content — an idempotency key that de-dups an agent retry of the same call). Per-tool headers apply to spec (HTTP) upstreams
-and win over an upstream-wide `headers:`; MCP upstreams ignore them.
+and win over an upstream-wide `headers:`; MCP upstreams ignore them. A header set here is
+no longer offered to the agent, even where the spec declares it as a parameter.
 
 ### `aliases` — discovery names
 Extra phrases indexed for `search_tools` only, so a poorly-named tool

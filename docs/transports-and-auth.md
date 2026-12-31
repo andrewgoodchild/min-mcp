@@ -732,9 +732,11 @@ client secret never goes anywhere else. See
   on the result, one changed upstream at a time. If a strong overlay binding
   breaks or `poisoning_policy: strict` trips, that upstream's new tools are
   refused and its last good ones keep serving, with an error in the log and a
-  retry in 30 seconds. A passthrough client is sent `notifications/tools/list_changed`
-  by the request that re-indexed; others see the change when their cached list
-  expires, within a minute. A request in flight finishes on the catalog it
+  retry in 30 seconds. A passthrough client from before 2026-07-28 is sent
+  `notifications/tools/list_changed` by the request that re-indexed. A 2026-07-28 client
+  is told if it asked, with `subscriptions/listen`; while one is listening, min-mcp looks for
+  changes every second without waiting for a request. Others see the change when their
+  cached list expires, within a minute. A request in flight finishes on the catalog it
   started with. Shadow mode keeps scoring against the startup catalog.
 
 ## `scopes` vs `filters`

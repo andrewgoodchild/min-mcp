@@ -1,0 +1,5 @@
+mode: passthrough
+upstreams:
+  - name: up
+    command: sh
+    args: [changing-server.sh]

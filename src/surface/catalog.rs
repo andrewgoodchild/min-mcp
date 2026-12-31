@@ -100,14 +100,16 @@ impl Catalog {
                     // Fingerprint the RAW upstream tool (description + schema) BEFORE
                     // any overlay patches it — this is what drift/rug-pull detection
                     // compares against.
-                    origin_sha.insert(t.id().to_string(), tool_fingerprint(&t.description, &schema));
+                    origin_sha.insert(t.id().to_string(), tool_fingerprint(&t.description, &up.pinned_schema(&schema)));
                     if let Some(d) = &o.description {
                         t.description = d.clone();
                     }
                     // Field patches need each field's real location, which for a
                     // spec tool sits behind a `$ref` in the shallow schema — so
                     // patch the resolved one, stored for `resolved_schema` to serve.
-                    if !o.fields.is_empty() {
+                    // A header the overlay sends is no longer the agent's to set.
+                    let withheld = patch::withhold_headers(&mut schema, o.headers.keys());
+                    if !o.fields.is_empty() || withheld {
                         apply_field_patches(&mut schema, &o.fields);
                         patched.insert(t.id().to_string(), schema);
                         // Record user-supplied fields for call-time injection (they
@@ -254,6 +256,11 @@ impl Surface {
         cat.exposed = exposed_names(mode, &cat.tools);
     }
 
+    /// Wakes when a re-index swaps in a new catalog.
+    pub fn catalog_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
     /// Record when upstream `idx` should next be re-listed, from its `ttlMs`.
     pub(super) fn schedule_recheck(&self, idx: usize, ttl_ms: Option<u64>) {
         // Capped: `Instant + Duration` panics on overflow on some platforms, and
@@ -346,6 +353,7 @@ impl Surface {
         next.index.inherit_usage(&current.index);
         crate::log_info!("re-indexed: {} tools (was {})", next.tools.len(), current.tools.len());
         *write(&self.catalog) = Arc::new(next);
+        self.changes.send_modify(|n| *n += 1);
         // What the old definitions answered, and whether that was cacheable at
         // all, may no longer hold.
         for idx in changed {

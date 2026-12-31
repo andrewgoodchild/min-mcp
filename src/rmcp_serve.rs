@@ -24,13 +24,14 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, ServerCapabilities, ServerConfig, Tool, CacheScope,
+    ReadResourceResult, ServerCapabilities, ServerConfig, SubscriptionFilter, Tool, CacheScope,
     ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, InputRequest,
     InputRequests, InputRequiredResult, InputResponses,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::transport::io::stdio;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
+use tokio::sync::watch;
 
 use crate::auth::{ClaimChecks, JwtVerifier};
 use crate::caller::Caller;
@@ -63,11 +64,19 @@ pub struct MinMcpServer {
     process_caller: Arc<Caller>,
     /// True when every HTTP request must carry its own identity.
     identity_enforced: bool,
+    /// Turns true when the client has gone or the server is stopping. Requests
+    /// in flight are waited for then, and a `listen` would never finish.
+    leaving: watch::Receiver<bool>,
 }
 
 impl MinMcpServer {
-    pub fn new(surface: Arc<Surface>, process_caller: Caller, identity_enforced: bool) -> Self {
-        Self { surface, process_caller: Arc::new(process_caller), identity_enforced }
+    pub fn new(
+        surface: Arc<Surface>,
+        process_caller: Caller,
+        identity_enforced: bool,
+        leaving: watch::Receiver<bool>,
+    ) -> Self {
+        Self { surface, process_caller: Arc::new(process_caller), identity_enforced, leaving }
     }
 
     /// The caller for this request: what the HTTP guard attached, else the
@@ -120,6 +129,41 @@ impl ServerHandler for MinMcpServer {
             );
         }
         info
+    }
+
+    /// Only a passthrough listing ever changes. The SDK narrows this to what
+    /// `get_info` advertises, which is tools.
+    fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        self.surface.is_passthrough().then(|| requested.clone())
+    }
+
+    /// Tell a client that asked when the tools change. Upstreams are otherwise
+    /// checked when a request comes in, and a client that is only listening
+    /// sends none, so this checks for it.
+    async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        let mut changes = self.surface.catalog_changes();
+        let mut leaving = self.leaving.clone();
+        let mut tick = tokio::time::interval(LISTEN_CHECK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = subscription.cancelled() => return Ok(()),
+                _ = async { leaving.wait_for(|gone| *gone).await.is_ok() } => return Ok(()),
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    if subscription.accepted().tools_list_changed == Some(true)
+                        && subscription.sink().notify_tool_list_changed().await.is_err()
+                    {
+                        return Ok(()); // the client has gone
+                    }
+                }
+                _ = tick.tick() => {
+                    self.surface.refresh_if_due().await;
+                }
+            }
+        }
     }
 
     async fn list_resources(
@@ -203,8 +247,10 @@ impl ServerHandler for MinMcpServer {
         let caller = self.caller(&context)?;
         // An upstream's tools changed: re-index before serving. In passthrough
         // the listing this client holds is now out of date, so say so; other
-        // clients see the change when their cached list expires (`ttlMs`).
-        if self.surface.refresh_if_due().await && self.surface.is_passthrough() {
+        // clients see the change when their cached list expires (`ttlMs`). From
+        // 2026-07-28 only a client that asked is told, on its `listen` stream.
+        let modern = context.protocol_version().is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
+        if self.surface.refresh_if_due().await && self.surface.is_passthrough() && !modern {
             let _ = context.peer.notify_tool_list_changed().await;
         }
         let name = request.name.to_string();
@@ -236,7 +282,7 @@ impl ServerHandler for MinMcpServer {
         };
         // From 2026-07-28 the question is the result, and the client calls again
         // with the answer. Before, the server asks while the call waits.
-        if context.protocol_version().is_some_and(|v| v >= ProtocolVersion::V_2026_07_28) {
+        if modern {
             let ask = InputRequest::Elicitation(ElicitRequest::new(params));
             return Ok(InputRequiredResult::new(Some(InputRequests::from([(SEND_AGAIN.into(), ask)])), Some(question.state)).into());
         }
@@ -327,6 +373,10 @@ fn json_to_tool(v: &Value) -> Option<Tool> {
     Some(Tool::new(name, description, Arc::new(schema)))
 }
 
+/// How often a `subscriptions/listen` stream looks for a changed upstream. It
+/// asks the upstream nothing unless one said it changed or its `ttlMs` ran out.
+const LISTEN_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long a client may reuse a list result (MCP 2026-07-28
 /// `ttlMs`). Unset, a client may refetch before every use. A
 /// minute bounds how stale a passthrough catalog can be after an upstream
@@ -394,9 +444,36 @@ fn value_to_call_result(result: &Value) -> CallToolResult {
 pub async fn serve_stdio(surface: Arc<Surface>, caller: Caller) -> Result<()> {
     // stdio is one process, one caller: there is no per-request identity to
     // enforce, so the process identity is the caller by definition.
-    let running = MinMcpServer::new(surface, caller, false).serve(stdio()).await?;
+    let (stdin, stdout) = stdio();
+    let (ended, leaving) = watch::channel(false);
+    let input = Input { stdin, ended };
+    let running = MinMcpServer::new(surface, caller, false, leaving).serve((input, stdout)).await?;
     running.waiting().await?;
     Ok(())
+}
+
+/// Stdin, which says when it has ended: the client is gone, but the SDK tells
+/// only its own loop.
+struct Input {
+    stdin: tokio::io::Stdin,
+    ended: watch::Sender<bool>,
+}
+
+impl tokio::io::AsyncRead for Input {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let (before, room) = (buf.filled().len(), buf.remaining() > 0);
+        let read = std::pin::Pin::new(&mut self.stdin).poll_read(cx, buf);
+        if let std::task::Poll::Ready(r) = &read {
+            if r.is_err() || (room && buf.filled().len() == before) {
+                self.ended.send_replace(true);
+            }
+        }
+        read
+    }
 }
 
 /// How HTTP requests are authenticated, from `auth:`.
@@ -687,7 +764,9 @@ pub async fn serve_http(
     use tokio::net::TcpListener;
     use tower::Layer;
 
-    let server = MinMcpServer::new(surface, process_caller, identity.enforced());
+    // Not `stopping` below, which counts its receivers to see connections end.
+    let (leave, leaving) = watch::channel(false);
+    let server = MinMcpServer::new(surface, process_caller, identity.enforced(), leaving);
     let process_caller = server.process_caller.clone();
     let identity = Arc::new(identity);
 
@@ -915,6 +994,7 @@ pub async fn serve_http(
     drop(listener);
     drop(stopped);
     let _ = stopping.send(true);
+    leave.send_replace(true);
     crate::log_info!("stopping: finishing requests in flight (up to {SHUTDOWN_GRACE:?})");
     tokio::select! {
         () = stopping.closed() => {}
@@ -928,7 +1008,8 @@ pub async fn serve_http(
 
 /// How long a stopping server waits for requests in flight. Inside the 30 s
 /// Kubernetes allows between SIGTERM and SIGKILL. A client holding an idle event
-/// stream open keeps its connection for all of it, which is the usual case.
+/// stream open keeps its connection for all of it, unless the stream is a
+/// `subscriptions/listen`, which is ended at once.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolves when the process is asked to stop: Ctrl-C, or SIGTERM from a

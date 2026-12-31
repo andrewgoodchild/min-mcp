@@ -152,6 +152,172 @@ mod http {
 }
 
 #[test]
+fn nothing_ever_changes_in_a_three_tool_listing_so_there_is_nothing_to_listen_to() {
+    let replies = stdio_exchange(
+        "bench/bigapi.yaml",
+        &[("subscriptions/listen", json!({"notifications": {"toolsListChanged": true}}))],
+    );
+    assert_eq!(replies[0]["error"]["code"], -32601, "{}", replies[0]);
+}
+
+#[cfg(unix)]
+mod listen {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CONFIG: &str = "tests/fixtures/e2e-changing.yaml";
+
+    fn frame(id: u64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = meta();
+        json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    /// Lines of a child's stdout, off a thread so a test can bound its wait.
+    fn lines_of(out: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    fn next(rx: &mpsc::Receiver<String>) -> Value {
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(15)).expect("a message")).expect("JSON")
+    }
+
+    fn is_the_notice(v: &Value, subscription: u64) {
+        assert_eq!(v["method"], "notifications/tools/list_changed", "{v}");
+        assert_eq!(v["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"], subscription, "{v}");
+    }
+
+    #[test]
+    fn a_client_that_only_listens_hears_of_a_change() {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--config", CONFIG])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let rx = lines_of(child.stdout.take().unwrap());
+        let wanted = json!({"notifications": {"toolsListChanged": true, "promptsListChanged": true}});
+        writeln!(stdin, "{}", frame(1, "subscriptions/listen", wanted)).unwrap();
+        let ack = next(&rx);
+        assert_eq!(ack["method"], "notifications/subscriptions/acknowledged", "{ack}");
+        assert_eq!(ack["params"]["notifications"], json!({"toolsListChanged": true}), "only what is advertised: {ack}");
+
+        // The client sends nothing more, so only the listener can notice.
+        is_the_notice(&next(&rx), 1);
+        writeln!(stdin, "{}", frame(2, "tools/list", json!({}))).unwrap();
+        let list = next(&rx);
+        let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
+        assert_eq!(names, [json!("added"), json!("first")]);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Both transports wait for requests in flight before they leave, and this
+    /// one would otherwise be in flight for ever.
+    fn leaves_at_once(child: &mut std::process::Child) {
+        let asked = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if asked.elapsed() > Duration::from_secs(3) {
+                let _ = child.kill();
+                panic!("still running 3 s after it was told to go");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_open_subscription_does_not_hold_up_the_exit() {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--config", CONFIG])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let rx = lines_of(child.stdout.take().unwrap());
+        writeln!(stdin, "{}", frame(1, "subscriptions/listen", json!({"notifications": {"toolsListChanged": true}}))).unwrap();
+        assert_eq!(next(&rx)["method"], "notifications/subscriptions/acknowledged");
+        drop(stdin);
+        leaves_at_once(&mut child);
+    }
+
+    #[test]
+    fn a_client_that_did_not_ask_is_not_told() {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--config", CONFIG])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let rx = lines_of(child.stdout.take().unwrap());
+        writeln!(stdin, "{}", frame(1, "tools/list", json!({}))).unwrap();
+        assert_eq!(next(&rx)["result"]["tools"].as_array().unwrap().len(), 1);
+        std::thread::sleep(Duration::from_millis(1500));
+        // This call re-indexes; every message up to the listing must be a reply.
+        writeln!(stdin, "{}", frame(2, "tools/call", json!({"name": "first", "arguments": {}}))).unwrap();
+        assert_eq!(next(&rx)["id"], 2);
+        writeln!(stdin, "{}", frame(3, "tools/list", json!({}))).unwrap();
+        let list = next(&rx);
+        assert_eq!(list["id"], 3);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2, "the call did re-index: {list}");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn it_works_over_http() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut server = Command::new(BIN)
+            .args(["serve", "--config", CONFIG, "--http", &format!("127.0.0.1:{port}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let body = frame(7, "subscriptions/listen", json!({"notifications": {"toolsListChanged": true}})).to_string();
+        let mut curl = Command::new("curl")
+            .args(["-sN", "--max-time", "15", "-X", "POST", &format!("http://127.0.0.1:{port}/"), "-d", &body])
+            .args(["-H", "Content-Type: application/json", "-H", "Accept: application/json, text/event-stream"])
+            .args(["-H", &format!("MCP-Protocol-Version: {VERSION}"), "-H", "Mcp-Method: subscriptions/listen"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let rx = lines_of(curl.stdout.take().unwrap());
+        let message = || loop {
+            let line = rx.recv_timeout(Duration::from_secs(15)).expect("an event");
+            if let Some(v) = line.strip_prefix("data:").and_then(|d| serde_json::from_str::<Value>(d.trim()).ok()) {
+                return v;
+            }
+        };
+        assert_eq!(message()["method"], "notifications/subscriptions/acknowledged");
+        is_the_notice(&message(), 7);
+        // Still listening when the server is asked to stop.
+        assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
+        leaves_at_once(&mut server);
+        let _ = curl.kill();
+        let _ = curl.wait();
+    }
+}
+
+#[test]
 fn a_modern_upstream_is_proxied_without_a_handshake() {
     // The inner min-mcp answers `server/discover`, so the outer one must take
     // the modern path; tools arriving at all proves the requests were accepted.

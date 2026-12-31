@@ -5,8 +5,20 @@
 use super::sending::CallKey;
 use super::*;
 
-/// Read-cache size bound (entries, not bytes — results are already capped).
+/// Read-cache size bound (entries, not bytes — text results are already capped,
+/// and one with a large file in it isn't kept).
 pub(super) const READ_CACHE_MAX_ENTRIES: usize = 512;
+
+/// The most base64 a cached result may carry. An attached file can be megabytes,
+/// and 512 of those would be gigabytes.
+const READ_CACHE_MAX_BINARY: usize = 256 * 1024;
+
+/// How much base64 a result's image, audio and resource blocks hold.
+fn binary_len(result: &Value) -> usize {
+    let blocks = result.get("content").and_then(Value::as_array);
+    let data = |b: &Value| b.get("data").or_else(|| b.pointer("/resource/blob")).and_then(Value::as_str).map_or(0, str::len);
+    blocks.into_iter().flatten().map(data).sum()
+}
 
 /// Canonical cache-key form of a call's arguments: object keys sorted
 /// recursively, so `{"a":1,"b":2}` and `{"b":2,"a":1}` — the same call — hit
@@ -76,6 +88,9 @@ impl Surface {
 
     /// Keep the answer to a read that `began` when it says.
     pub(super) fn cache_read(&self, key: CallKey, idx: usize, began: u64, result: &Value) {
+        if binary_len(result) > READ_CACHE_MAX_BINARY {
+            return;
+        }
         let mut cache = lock(&self.read_cache);
         let now = self.uptime_ms();
         cache.put(key, idx, began, now, self.cache_ttl_ms(), READ_CACHE_MAX_ENTRIES, result.clone());

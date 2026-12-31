@@ -43,7 +43,12 @@ pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Read a response body as text, refusing past `max` bytes: early, by the
 /// declared length, or as the stream crosses it.
-pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<String> {
+pub async fn read_capped(resp: reqwest::Response, max: usize) -> Result<String> {
+    Ok(String::from_utf8_lossy(&read_capped_bytes(resp, max).await?).into_owned())
+}
+
+/// [`read_capped`], for a body that may not be text.
+pub async fn read_capped_bytes(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     let too_big = || match max / (1024 * 1024) {
         0 => anyhow!("response exceeds the {} KiB limit", max / 1024),
         mib => anyhow!("response exceeds the {mib} MiB limit"),
@@ -58,7 +63,7 @@ pub async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Stri
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 /// Did reading a response fail on reqwest's timeout? The per-request deadline
