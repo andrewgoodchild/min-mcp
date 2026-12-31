@@ -147,18 +147,15 @@ impl Backend {
         }
     }
 
-    /// A tool's own schema as `authored_sha` fingerprints it. Users keep those
-    /// pins in their configs, so a spec operation with no request body still
-    /// hashes with the `"body": null` its schema had up to 0.6.
-    pub fn pinned_schema<'a>(&self, schema: &'a Value) -> std::borrow::Cow<'a, Value> {
+    /// A tool's own schema as `authored_sha` fingerprints it: `listed`, unless it
+    /// was made from a spec ([`Spec::pinned_input_schema`]).
+    pub fn pinned_schema<'a>(&self, tool_name: &str, listed: &'a Value) -> std::borrow::Cow<'a, Value> {
         use std::borrow::Cow;
-        let props = schema.get("properties").and_then(Value::as_object);
-        if !matches!(self, Backend::Spec(_)) || props.is_none_or(|p| p.contains_key("body")) {
-            return Cow::Borrowed(schema);
-        }
-        let mut pinned = schema.clone();
-        pinned["properties"]["body"] = Value::Null;
-        Cow::Owned(pinned)
+        let own = match self {
+            Backend::Spec(s) => s.spec.get(tool_name).map(|op| s.spec.pinned_input_schema(op)),
+            _ => None,
+        };
+        own.map_or(Cow::Borrowed(listed), Cow::Owned)
     }
 
     pub fn kind(&self) -> &'static str {

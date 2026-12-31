@@ -100,7 +100,7 @@ impl Catalog {
                     // Fingerprint the RAW upstream tool (description + schema) BEFORE
                     // any overlay patches it — this is what drift/rug-pull detection
                     // compares against.
-                    origin_sha.insert(t.id().to_string(), tool_fingerprint(&t.description, &up.pinned_schema(&schema)));
+                    origin_sha.insert(t.id().to_string(), tool_fingerprint(&t.description, &up.pinned_schema(&t.name, &schema)));
                     if let Some(d) = &o.description {
                         t.description = d.clone();
                     }

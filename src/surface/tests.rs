@@ -2762,6 +2762,46 @@ async fn a_pin_made_before_bodiless_operations_lost_their_null_body_still_holds(
 }
 
 #[tokio::test]
+async fn a_nullable_field_takes_null_and_is_still_checked() {
+    let op = json!({"requestBody": {"content": {"application/json": {"schema": {
+        "type": "object", "required": ["note", "state", "owner", "parent"], "properties": {
+            "note": {"type": "string", "nullable": true},
+            "state": {"type": "string", "enum": ["open", "done"], "nullable": true},
+            "owner": {"type": "object", "nullable": true, "required": ["id"], "properties": {"id": {"type": "string"}}},
+            "parent": {"nullable": true, "allOf": [{"type": "object"}]},
+        }}}}}});
+    let s = spec_surface("nullable", op.clone(), "").await;
+    let cat = s.cat();
+    let schema = s.resolved_schema(&cat, cat.def("up.Op").unwrap());
+    assert!(!schema.to_string().contains("nullable"), "{schema}");
+    let check = |owner: Value, state: Value| {
+        preflight_error(&schema, &json!({"body": {"note": null, "state": state, "owner": owner, "parent": null}}))
+    };
+    assert_eq!(check(Value::Null, Value::Null), None);
+    assert_eq!(check(json!({"id": "1"}), json!("open")), None);
+    assert_eq!(check(json!({"id": "1"}), json!("shut")).unwrap()["field"], "body.state");
+    assert_eq!(check(json!({}), Value::Null).unwrap()["field"], "body.owner.id", "a nullable object is still looked into");
+    assert_eq!(check(json!("me"), Value::Null).unwrap()["error"], "expected_object");
+    let mut args = json!({"body": {"owner": "{\"id\": \"1\"}"}});
+    decode_stringified(&schema, &mut args);
+    assert_eq!(args["body"]["owner"], json!({"id": "1"}));
+
+    // A pin is of what the spec said, not of how it is restated.
+    let declared = op["requestBody"]["content"]["application/json"]["schema"].clone();
+    let old = json!({
+        "type": "object",
+        "description": "POST /x — call via {path_params, query_params, body}.",
+        "properties": {
+            "path_params": {"type": "object", "description": "Values for {placeholders} in the path."},
+            "query_params": {"type": "object", "description": "Query-string parameters."},
+            "body": declared,
+        }
+    });
+    let map = s.source_map(None);
+    assert_eq!(map["tools"][0]["schema_sha"], json!(tool_fingerprint(&cat.def("up.Op").unwrap().description, &old)));
+}
+
+#[tokio::test]
 async fn a_header_an_overlay_sends_is_not_offered_to_the_agent() {
     let op = json!({"parameters": [
         {"name": "x-v", "in": "header", "required": true, "schema": {"type": "string"}},

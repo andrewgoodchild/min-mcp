@@ -436,7 +436,21 @@ impl Spec {
     /// / `in: formData` parameters). This is what get_tool_details shows for a
     /// spec-backed tool.
     pub fn tool_input_schema(&self, op: &Operation) -> Value {
-        self.build_input_schema(op, true)
+        let mut schema = self.build_input_schema(op, true);
+        state_null(&mut schema);
+        schema
+    }
+
+    /// [`Self::tool_input_schema`] as `authored_sha` fingerprints it: before what
+    /// the spec says is restated for JSON Schema. Users keep those pins in their
+    /// configs, so it also keeps the `"body": null` that an operation without a
+    /// request body had up to 0.6.
+    pub fn pinned_input_schema(&self, op: &Operation) -> Value {
+        let mut schema = self.build_input_schema(op, true);
+        if let Some(props) = schema["properties"].as_object_mut() {
+            props.entry("body").or_insert(Value::Null);
+        }
+        schema
     }
 
     /// A cheap input schema for LOAD time: the same envelope, but `$ref`s are left
@@ -522,6 +536,55 @@ impl Spec {
             "description": format!("{} {} — call via {{{parts}}}.", op.method.to_uppercase(), op.path),
             "properties": properties,
         })
+    }
+}
+
+/// Say in JSON Schema what OpenAPI 3.0 says with `nullable: true`, which JSON
+/// Schema doesn't know: a client that validates would refuse a null the API
+/// takes. Whatever constrains the value is widened to let null through.
+fn state_null(schema: &mut Value) {
+    let Some(node) = schema.as_object_mut() else { return };
+    // Only where a schema can be: a property may itself be called `nullable`.
+    for (key, v) in node.iter_mut() {
+        match (key.as_str(), v) {
+            ("properties" | "patternProperties", Value::Object(props)) => props.values_mut().for_each(state_null),
+            ("allOf" | "anyOf" | "oneOf", Value::Array(branches)) => branches.iter_mut().for_each(state_null),
+            ("items" | "additionalProperties", v) => state_null(v),
+            _ => {}
+        }
+    }
+    let constrained = ["type", "enum", "allOf", "anyOf", "oneOf"].iter().any(|k| node.contains_key(*k));
+    if node.get("nullable") != Some(&Value::Bool(true)) || !constrained || node.contains_key("$ref") {
+        return; // with nothing to widen, null is let through already
+    }
+    node.shift_remove("nullable");
+    match node.get_mut("type") {
+        Some(Value::Array(types)) if !types.iter().any(|t| t == "null") => types.push(json!("null")),
+        Some(ty @ Value::String(_)) if ty != "null" => *ty = json!([ty.take(), "null"]),
+        _ => {}
+    }
+    // An enum often leaves null out. The clarified spec says that forbids it;
+    // authors who also wrote `nullable` meant to allow it.
+    if let Some(Value::Array(values)) = node.get_mut("enum") {
+        if !values.iter().any(Value::is_null) {
+            values.push(Value::Null);
+        }
+    }
+    let null_only = json!({"type": "null"});
+    if ["allOf", "oneOf"].iter().any(|k| node.contains_key(*k)) {
+        // A null branch in `allOf` would forbid everything else, and a second
+        // one in `oneOf` would forbid null, so they go behind an `anyOf`.
+        let mut rest = serde_json::Map::new();
+        for k in ["allOf", "anyOf", "oneOf"] {
+            if let Some(v) = node.shift_remove(k) {
+                rest.insert(k.to_string(), v);
+            }
+        }
+        node.insert("anyOf".into(), json!([rest, null_only]));
+    } else if let Some(Value::Array(branches)) = node.get_mut("anyOf") {
+        if !branches.contains(&null_only) {
+            branches.push(null_only);
+        }
     }
 }
 
@@ -1068,5 +1131,43 @@ mod tests {
         assert_eq!(body["properties"]["file"]["type"], json!(["string", "object"]), "`file` is no JSON Schema type");
         assert!(body["properties"]["file"]["description"].as_str().unwrap().starts_with("The scan"));
         assert_eq!(body["required"], json!(["file"]));
+    }
+
+    #[test]
+    fn nullable_is_restated_as_json_schema() {
+        let stated = |mut v: Value| {
+            state_null(&mut v);
+            v
+        };
+        for (openapi, json_schema) in [
+            (json!({"type": "string", "nullable": true, "description": "d"}), json!({"type": ["string", "null"], "description": "d"})),
+            // the enum has to take null as well
+            (json!({"type": "string", "enum": ["a"], "nullable": true}), json!({"type": ["string", "null"], "enum": ["a", null]})),
+            (json!({"type": "string", "enum": ["a", null], "nullable": true}), json!({"type": ["string", "null"], "enum": ["a", null]})),
+            (json!({"nullable": true, "anyOf": [{"type": "object"}]}), json!({"anyOf": [{"type": "object"}, {"type": "null"}]})),
+            // null matching two branches of a `oneOf` would be refused
+            (
+                json!({"nullable": true, "oneOf": [{"type": "string", "nullable": true}, {"type": "number"}]}),
+                json!({"anyOf": [{"oneOf": [{"type": ["string", "null"]}, {"type": "number"}]}, {"type": "null"}]}),
+            ),
+            (
+                json!({"nullable": true, "allOf": [{"type": "object"}], "description": "d"}),
+                json!({"description": "d", "anyOf": [{"allOf": [{"type": "object"}]}, {"type": "null"}]}),
+            ),
+            // nested, wherever a schema can be
+            (
+                json!({"type": "array", "items": {"type": "object", "additionalProperties": {"type": "number", "nullable": true}}}),
+                json!({"type": "array", "items": {"type": "object", "additionalProperties": {"type": ["number", "null"]}}}),
+            ),
+        ] {
+            assert_eq!(stated(openapi.clone()), json_schema, "{openapi}");
+        }
+        for same in [
+            json!({"type": "string", "nullable": false}),
+            json!({"nullable": true}),
+            json!({"type": "object", "properties": {"nullable": {"type": "boolean"}}, "example": {"type": "x", "nullable": true}}),
+        ] {
+            assert_eq!(stated(same.clone()), same);
+        }
     }
 }
