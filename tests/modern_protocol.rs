@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use serde_json::{json, Value};
 
 mod common;
-use common::{HttpServer, BIN};
+use common::BIN;
 
 const VERSION: &str = "2026-07-28";
 
@@ -106,7 +106,7 @@ mod http {
 
     #[test]
     fn http_serves_a_client_that_never_initializes() {
-        let server = HttpServer::start("127.0.0.1", &["--config", "bench/bigapi.yaml"]);
+        let server = common::HttpServer::start("127.0.0.1", &["--config", "bench/bigapi.yaml"]);
         let port = server.port;
 
         let (status, discover) = post(port, "server/discover", json!({}), None);
@@ -257,7 +257,7 @@ mod listen {
 
     #[test]
     fn it_works_over_http() {
-        let mut server = HttpServer::start("127.0.0.1", &["--config", CONFIG]);
+        let mut server = common::HttpServer::start("127.0.0.1", &["--config", CONFIG]);
         let body = frame(7, "subscriptions/listen", json!({"notifications": {"toolsListChanged": true}})).to_string();
         let mut curl = Command::new("curl")
             .args(["-sN", "--max-time", "15", "-X", "POST", &server.url(), "-d", &body])

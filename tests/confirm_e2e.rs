@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 mod common;
-use common::{HttpServer, BIN};
+use common::BIN;
 
 /// An API with one write, which loses its first answer: a 504, then 200s.
 /// Returns the config that fronts it, and the count of what it got.
@@ -172,7 +172,7 @@ fn an_older_client_is_asked_while_the_call_waits() {
 #[test]
 fn an_older_client_is_asked_over_http_too() {
     let (config, hits) = api("http");
-    let server = HttpServer::start("127.0.0.1", &["--config", config.to_str().unwrap()]);
+    let server = common::HttpServer::start("127.0.0.1", &["--config", config.to_str().unwrap()]);
     // each POST is its own curl, whose output is read as it comes
     let post = |m: &Value, session: &str| {
         let mut curl = Command::new("curl")
