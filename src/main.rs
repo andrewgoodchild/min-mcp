@@ -14,6 +14,7 @@ mod caller;
 mod config;
 mod crypto;
 mod exec;
+mod files;
 mod gate_core;
 mod limit_core;
 mod http_upstream;

@@ -147,6 +147,20 @@ impl Backend {
         }
     }
 
+    /// A tool's own schema as `authored_sha` fingerprints it. Users keep those
+    /// pins in their configs, so a spec operation with no request body still
+    /// hashes with the `"body": null` its schema had up to 0.6.
+    pub fn pinned_schema<'a>(&self, schema: &'a Value) -> std::borrow::Cow<'a, Value> {
+        use std::borrow::Cow;
+        let props = schema.get("properties").and_then(Value::as_object);
+        if !matches!(self, Backend::Spec(_)) || props.is_none_or(|p| p.contains_key("body")) {
+            return Cow::Borrowed(schema);
+        }
+        let mut pinned = schema.clone();
+        pinned["properties"]["body"] = Value::Null;
+        Cow::Owned(pinned)
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Backend::Mcp(_) => "mcp",
@@ -219,7 +233,8 @@ impl SpecBackend {
             (None, Some(var)) => std::env::var(var).unwrap_or_default().into(),
             (None, None) => String::new().into(),
         };
-        let spec = Spec::load(spec_path).with_context(|| format!("loading spec {spec_path}"))?;
+        let mut spec = Spec::load(spec_path).with_context(|| format!("loading spec {spec_path}"))?;
+        spec.withhold_headers(cfg.headers.keys().cloned());
         Ok(SpecBackend {
             name: cfg.name.clone(),
             spec: Arc::new(spec),
@@ -266,10 +281,14 @@ impl SpecBackend {
         let Some(op) = self.spec.get(op_id) else {
             return Ok((err_result(format!("unknown operation {op_id:?}")), Reach::NotSent));
         };
-        let pp = args.get("path_params").cloned().unwrap_or(json!({}));
-        let qp = args.get("query_params").cloned().unwrap_or(json!({}));
-        let body = args.get("body").cloned().unwrap_or(json!({}));
-        let out = self.executor.execute(&self.spec, op, &pp, &qp, &body, extra_headers, deadline).await?;
+        let part = |name: &str| args.get(name).unwrap_or(&Value::Null);
+        let parts = crate::exec::Args {
+            path: part("path_params"),
+            query: part("query_params"),
+            headers: part("header_params"),
+            body: part("body"),
+        };
+        let (out, attached) = self.executor.execute(&self.spec, op, parts, extra_headers, deadline).await?;
         // shape into an MCP tool result; mark isError on HTTP >= 400 or transport error
         let is_error = out.get("error").is_some()
             || out.get("status").and_then(Value::as_u64).map(|s| s >= 400).unwrap_or(false);
@@ -280,10 +299,10 @@ impl SpecBackend {
             Some(s) if s < 500 => Reach::Answered,
             _ => Reach::NoAnswer,
         };
-        let r = json!({
-            "content": [{"type": "text", "text": serde_json::to_string(&out).unwrap_or_default()}],
-            "isError": is_error,
-        });
+        // The envelope stays first: response shaping and composites read it there.
+        let mut content = vec![json!({"type": "text", "text": serde_json::to_string(&out).unwrap_or_default()})];
+        content.extend(attached);
+        let r = json!({"content": content, "isError": is_error});
         Ok((r, reach))
     }
 }

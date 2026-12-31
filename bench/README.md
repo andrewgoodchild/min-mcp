@@ -15,8 +15,8 @@ Example output:
 
 | spec | tools | raw tokens | minified | compression |
 |---|---|---:|---:|---:|
-| acme-store (bundled, 4 ops) | 4 → 3 | 498 | 372 | 1× |
-| bigapi (bundled, 120 ops) | 120 → 3 | 17,350 | 372 | 47× |
+| acme-store (bundled, 4 ops) | 4 → 3 | 492 | 442 | 1× |
+| bigapi (bundled, 120 ops) | 120 → 3 | 17,110 | 442 | 39× |
 
 ## What it measures
 
@@ -28,7 +28,7 @@ Example output:
   sees (`search_tools` / `get_tool_details` / `call_tool`).
 
 The ratio is the compression. The load-bearing property: **minified cost is ~flat
-(372 tokens here) no matter how big the upstream is** — 4 ops or 120 ops, the
+(442 tokens here) no matter how big the upstream is** — 4 ops or 120 ops, the
 agent pays the same — whereas the naive cost scales with the operation count.
 [`bench/specs/bigapi.json`](specs/bigapi.json) is a synthetic 120-operation spec
 bundled so this runs with nothing but the repo.

@@ -30,6 +30,7 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         upstreams: vec![],
         catalog: RwLock::new(std::sync::Arc::new(catalog)),
         refreshing: tokio::sync::Mutex::new(()),
+        changes: tokio::sync::watch::Sender::new(0),
         recheck_at: Mutex::new(vec![]),
         shadow: super::shadow::Shadow::new(&[], false),
         workflow_by_id: std::collections::HashMap::new(),
@@ -2299,6 +2300,20 @@ fn a_read_that_raced_a_write_is_not_cached() {
 }
 
 #[test]
+fn a_result_with_a_large_file_in_it_is_not_cached() {
+    let s = test_surface(serde_yaml::from_str("mode: three_tool\nupstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
+    let cached = |id: &str, block: Value| {
+        let key = super::sending::call_key(id, &json!({}));
+        s.cache_read(key, 0, s.read_began(0), &json!({"content": [{"type": "text", "text": "{}"}, block]}));
+        s.cached(&key).is_some()
+    };
+    let big = "A".repeat(300 * 1024);
+    assert!(cached("a", json!({"type": "image", "data": "AAAA", "mimeType": "image/png"})));
+    assert!(!cached("b", json!({"type": "image", "data": big, "mimeType": "image/png"})));
+    assert!(!cached("c", json!({"type": "resource", "resource": {"uri": "x:y", "blob": big}})));
+}
+
+#[test]
 fn a_full_cache_loses_its_oldest_entry_only() {
     let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
     let max = super::cache::READ_CACHE_MAX_ENTRIES;
@@ -2711,4 +2726,56 @@ fn settings_that_could_not_keep_their_promise_are_refused() {
     assert_eq!(err("lost_write_hold_s: 600\n"), "");
     assert!(err("lost_write_confirm: true\n").contains("lost_write_hold_s"));
     assert_eq!(err("lost_write_hold_s: 600\nlost_write_confirm: true\n"), "");
+}
+
+/// A surface over a one-operation spec (`POST /x`), written to a file as the
+/// config needs it.
+async fn spec_surface(name: &str, op: Value, extra: &str) -> Surface {
+    let path = std::env::temp_dir().join(format!("minmcp_{name}_{}.json", std::process::id()));
+    let mut op = op;
+    op["operationId"] = json!("Op");
+    std::fs::write(&path, json!({"paths": {"/x": {"post": op}}}).to_string()).unwrap();
+    let yaml = format!("upstreams:\n  - name: up\n    spec: {path:?}\n    base_url: http://127.0.0.1:9\n{extra}");
+    let s = Surface::build(Config::from_yaml(&yaml).unwrap(), Secrets::env_only()).await.expect("surface");
+    let _ = std::fs::remove_file(&path);
+    s
+}
+
+#[tokio::test]
+async fn a_pin_made_before_bodiless_operations_lost_their_null_body_still_holds() {
+    let s = spec_surface("pin", json!({"summary": "Ping"}), "").await;
+    // the schema 0.6 generated, fingerprinted as 0.6 did
+    let old = json!({
+        "type": "object",
+        "description": "POST /x — call via {path_params, query_params, body}.",
+        "properties": {
+            "path_params": {"type": "object", "description": "Values for {placeholders} in the path."},
+            "query_params": {"type": "object", "description": "Query-string parameters."},
+            "body": null,
+        }
+    });
+    let pin = tool_fingerprint("Op: POST /x — Ping", &old);
+    assert_eq!(s.source_map(None)["tools"][0]["schema_sha"], json!(pin));
+    let overlaid = format!("overlays:\n  - tool: up.Op\n    description: d\n    authored_sha: \"{pin}\"\n");
+    let s = spec_surface("pin_overlaid", json!({"summary": "Ping"}), &overlaid).await;
+    assert_eq!(s.source_map(None)["tools"][0]["overlay"]["status"], "ok");
+}
+
+#[tokio::test]
+async fn a_header_an_overlay_sends_is_not_offered_to_the_agent() {
+    let op = json!({"parameters": [
+        {"name": "x-v", "in": "header", "required": true, "schema": {"type": "string"}},
+        {"name": "If-Match", "in": "header", "schema": {"type": "string"}}]});
+    let schema = |s: &Surface| {
+        let cat = s.cat();
+        s.resolved_schema(&cat, cat.def("up.Op").unwrap())["properties"].clone()
+    };
+    let overlay = |headers: &str| format!("overlays:\n  - tool: up.Op\n    headers: {headers}\n");
+    let bare = schema(&spec_surface("hdr0", op.clone(), "").await);
+    assert_eq!(bare["header_params"]["required"], json!(["x-v"]));
+    let one = schema(&spec_surface("hdr1", op.clone(), &overlay("{X-V: '3'}")).await);
+    assert_eq!(one["header_params"]["properties"], json!({"If-Match": {"type": "string"}}));
+    assert!(one["header_params"].get("required").is_none(), "{one}");
+    let none = schema(&spec_surface("hdr2", op, &overlay("{X-V: '3', if-match: z}")).await);
+    assert!(none.get("header_params").is_none(), "{none}");
 }

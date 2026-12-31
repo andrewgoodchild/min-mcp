@@ -52,7 +52,11 @@ impl Surface {
                 // for a bare tool is the one to pin when it gains an overlay.
                 let live_sha = match cat.origin_sha.get(t.id()) {
                     Some(sha) => sha.clone(),
-                    None => tool_fingerprint(&t.description, &resolved),
+                    None => {
+                        let up = self.upstreams.get(t.upstream_idx);
+                        let schema = up.map_or(std::borrow::Cow::Borrowed(&resolved), |b| b.pinned_schema(&resolved));
+                        tool_fingerprint(&t.description, &schema)
+                    }
                 };
                 let overlay = self.config.overlay_for(t.id()).map(|o| {
                     overlaid += 1;

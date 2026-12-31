@@ -58,6 +58,27 @@ pub(super) fn apply_field_patches(schema: &mut Value, fields: &HashMap<String, c
     }
 }
 
+/// Drop these headers from a spec tool's `header_params`, and the part itself
+/// once it is empty. True if the schema changed.
+pub(super) fn withhold_headers<'a>(schema: &mut Value, names: impl Iterator<Item = &'a String>) -> bool {
+    let Some(parts) = schema.get_mut("properties").and_then(Value::as_object_mut) else { return false };
+    let Some(headers) = parts.get_mut("header_params").and_then(Value::as_object_mut) else { return false };
+    let mut changed = false;
+    for name in names {
+        let props = headers.get_mut("properties").and_then(Value::as_object_mut);
+        let Some(found) = props.as_ref().and_then(|p| p.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()) else { continue };
+        if let Some(p) = props {
+            p.remove(&found);
+        }
+        set_required(headers, &found, false);
+        changed = true;
+    }
+    if changed && headers.get("properties").and_then(Value::as_object).is_none_or(|p| p.is_empty()) {
+        parts.remove("header_params");
+    }
+    changed
+}
+
 /// Navigate the `properties` chain to the object schema that *contains* the final
 /// path segment, returning (container, field_name). `body.currency` ->
 /// (schema at `.properties.body`, "currency"). None if any segment is absent.

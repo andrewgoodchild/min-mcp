@@ -55,7 +55,7 @@ jsonwebtoken = "9"
 # `rustls` implies aws-lc-rs (NASM on Windows) — see `crate::crypto` for the
 # provider install that "no provider" then requires. `form`/`query` moved
 # behind their own features in 0.13.
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "multipart", "rustls-no-provider"] }
 # Official MCP SDK — serves both agent-facing transports (behind its
 # ServerHandler), while the surface, spec executor, and upstream clients stay
 # hand-rolled. `server` = ServerHandler; `transport-io` = stdio();

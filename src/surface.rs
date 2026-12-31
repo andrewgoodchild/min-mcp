@@ -99,6 +99,8 @@ pub struct Surface {
     catalog: RwLock<Arc<Catalog>>,
     /// Held while re-indexing, so one request does it and the rest keep serving.
     refreshing: tokio::sync::Mutex<()>,
+    /// Counts catalog swaps, for the clients listening for them.
+    changes: tokio::sync::watch::Sender<u64>,
     /// When each upstream is next due a re-list, from its listing's `ttlMs`;
     /// `None` = only when it announces a change.
     recheck_at: Mutex<Vec<Option<Instant>>>,
@@ -248,6 +250,7 @@ impl Surface {
             upstreams,
             catalog: RwLock::new(Arc::new(catalog)),
             refreshing: tokio::sync::Mutex::new(()),
+            changes: tokio::sync::watch::Sender::new(0),
             recheck_at: Mutex::new(vec![None; n_upstreams]),
             workflow_by_id,
             log,

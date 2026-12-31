@@ -12,6 +12,29 @@ All notable changes to min-mcp. Format loosely follows
   rather than only refusing it. Works with clients that support MCP elicitation, from before and
   after 2026-07-28; for others nothing changes. One yes sends one repeat of that one write, which
   is part of what is proved about `lost_write_hold_s`. Off by default.
+- **Header parameters from the spec.** An operation's `in: header` parameters are offered to the
+  agent as `header_params`; before, they were dropped without a word, even required ones. Headers
+  the config or an overlay sends, and credentials, are not offered.
+- **File uploads.** `multipart/form-data` bodies are sent as multipart, not as a URL-encoded form,
+  and `application/octet-stream` and the like as the bytes. The agent gives binary data as
+  `{"base64": "…"}`.
+- **`subscriptions/listen`** in passthrough mode: a 2026-07-28 client that asks is told when the
+  tools change, without having to send a request first. A 2026-07-28 client that did not ask is no longer
+  sent the notification, as that version requires.
+
+### Changed
+
+- `authored_sha` pins need renewing on operations that now have `header_params` or a file in
+  their body: run `minmcp map` for the new value. Others keep the fingerprint they had. Until
+  then the overlay still applies, with the usual "changed" warning.
+
+### Fixed
+
+- **A binary response from a spec upstream is no longer garbled.** Images, audio and other files
+  come back as MCP content blocks, up to 3 MiB; larger ones are left out and the result says so.
+- **Operations without a request body had `"body": null` in their input schema**, which is not valid
+  JSON Schema. It is now left out. A `POST`, `PUT` or `PATCH` body the spec declares without a
+  schema is no longer listed as `null` either.
 
 ## [0.6.0] — 2026-12-27
 

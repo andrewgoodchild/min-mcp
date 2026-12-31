@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::config::ResultFormat;
 use crate::secrets::Secrets;
-use crate::spec::{Operation, QueryStyle, Spec};
+use crate::spec::{BodyEncoding, Operation, QueryStyle, Spec};
 
 // A high safety net only — NOT the agent-facing budget. The budget truncation
 // happens in the surface AFTER overlays/projection shrink the payload; if we
@@ -56,7 +56,7 @@ fn truncate_chars(rendered: &str) -> (String, bool) {
 /// Percent-encode an agent-supplied value as a single URL path segment (RFC
 /// 3986 unreserved kept; everything else — crucially `/` — encoded). A pure `.`
 /// or `..` segment is encoded too, since it would otherwise traverse a level.
-fn encode_path_segment(s: &str) -> String {
+pub(crate) fn encode_path_segment(s: &str) -> String {
     if s == "." {
         return "%2E".to_string();
     }
@@ -127,13 +127,48 @@ fn serialize_query(key: &str, value: &Value, style: QueryStyle, out: &mut Vec<(S
 /// A single query/form value as a string — matching `flatten_form`'s rendering
 /// (bool → `true`/`false`, numbers verbatim). `None` for anything non-scalar
 /// (array/object/null), which the caller treats as "no flat form".
-fn scalar_str(v: &Value) -> Option<String> {
+pub(crate) fn scalar_str(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// One operation's arguments, as the agent sent them.
+pub struct Args<'a> {
+    pub path: &'a Value,
+    pub query: &'a Value,
+    pub headers: &'a Value,
+    pub body: &'a Value,
+}
+
+/// The headers the agent set, checked against the ones this operation takes. An
+/// unknown one is an error, not dropped: the agent would think it was sent.
+fn agent_headers(spec: &Spec, op: &Operation, given: &Value) -> Result<Vec<(String, SecretString)>, String> {
+    let given = match given {
+        Value::Null => return Ok(vec![]),
+        Value::Object(o) => o,
+        _ => return Err("header_params must be an object of header names and values; nothing was sent".into()),
+    };
+    let known = spec.header_params(op);
+    let mut out = Vec::new();
+    for (name, v) in given.iter().filter(|(_, v)| !v.is_null()) {
+        let Some(known) = known.iter().find(|k| k.eq_ignore_ascii_case(name)) else {
+            let takes = if known.is_empty() { "none".to_string() } else { known.join(", ") };
+            return Err(format!("{} takes no header_params.{name} (it takes: {takes}); nothing was sent", op.op_id));
+        };
+        let text = match v {
+            Value::Array(items) => items.iter().map(scalar_str).collect::<Option<Vec<_>>>().map(|v| v.join(",")),
+            v => scalar_str(v),
+        };
+        let text = text.filter(|t| http::HeaderValue::from_str(t).is_ok()).ok_or_else(|| {
+            format!("header_params.{name} must be a single line of plain text, or a list of them; nothing was sent")
+        })?;
+        out.push((known.clone(), text.into()));
+    }
+    Ok(out)
 }
 
 pub struct Executor {
@@ -200,20 +235,18 @@ impl Executor {
         })
     }
 
-    // One HTTP call's inputs, threaded from dispatch. Grouping them into a
-    // struct would add a type for a single call site without making the call
-    // clearer, so the lint is allowed deliberately.
-    #[allow(clippy::too_many_arguments)]
+    /// The result envelope, `{status, body, truncated}` or `{error}`, and the MCP
+    /// content block of a body that isn't text.
     pub async fn execute(
         &self,
         spec: &Spec,
         op: &Operation,
-        path_params: &Value,
-        query_params: &Value,
-        body: &Value,
+        args: Args<'_>,
         extra_headers: &[(String, SecretString)],
         deadline: Option<std::time::Duration>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<Value>)> {
+        let Args { path: path_params, query: query_params, headers: header_params, body } = args;
+        let refuse = |why: String| Ok((json!({"error": why}), None));
         // fill {placeholders}. Path param values are agent-controlled, so they
         // are percent-encoded as a single path segment — otherwise a value like
         // "../charges" or ".." would let the agent reach a DIFFERENT endpoint on
@@ -229,8 +262,12 @@ impl Executor {
         }
         if let Some(start) = path.find('{') {
             let missing = &path[start + 1..path[start..].find('}').map(|e| start + e).unwrap_or(path.len())];
-            return Ok(json!({"error": format!("missing path parameter {missing:?} for {}", op.op_id)}));
+            return refuse(format!("missing path parameter {missing:?} for {}", op.op_id));
         }
+        let agent_headers = match agent_headers(spec, op, header_params) {
+            Ok(h) => h,
+            Err(e) => return refuse(e),
+        };
 
         // `base_url` has no trailing slash, and a path must start with one; a
         // spec that forgets would otherwise run the two together (`…/v1users`).
@@ -255,10 +292,21 @@ impl Executor {
             merged.push(("accept".into(), accept.clone().into()));
         }
         merged.extend(self.headers.iter().cloned());
+        // The agent's can't collide with those above: `Spec::header_params`
+        // leaves out every name the config or min-mcp sends.
+        merged.extend(agent_headers);
         for (k, v) in extra_headers {
             merged.retain(|(mk, _)| !mk.eq_ignore_ascii_case(k)); // overlay wins over any prior
             merged.push((k.clone(), v.clone()));
         }
+        let has_body = !body.is_null() && body.as_object().map(|o| !o.is_empty()).unwrap_or(true);
+        let declared = if has_body { spec.declared_body(op) } else { Value::Null };
+        let encoding = if has_body { spec.body_encoding(op, &declared) } else { BodyEncoding::Form };
+        if matches!(encoding, BodyEncoding::Multipart(_)) {
+            // It has to name the boundary, which only the encoder knows.
+            merged.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        }
+        let typed = merged.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
         for (k, v) in &merged {
             req = req.header(k, v.expose_secret());
         }
@@ -278,16 +326,40 @@ impl Executor {
         }
 
         // body: encode per the operation's declared media type
-        if !body.is_null() && body.as_object().map(|o| !o.is_empty()).unwrap_or(true) {
-            let media = spec.body_media_type(op).unwrap_or_default();
-            if media.contains("json") {
-                req = req.json(body);
-            } else {
-                // default to form encoding (Stripe and most legacy APIs)
-                let mut pairs = Vec::new();
-                flatten_form(body, "", &mut pairs);
-                req = req.form(&pairs);
-            }
+        if has_body {
+            req = match &encoding {
+                BodyEncoding::Json => req.json(body),
+                BodyEncoding::Form => {
+                    let mut pairs = Vec::new();
+                    flatten_form(body, "", &mut pairs);
+                    req.form(&pairs)
+                }
+                BodyEncoding::Multipart(encoding) => {
+                    let Some(fields) = body.as_object() else {
+                        return refuse("body must be an object of form fields; nothing was sent".into());
+                    };
+                    match crate::files::multipart(fields, &declared, encoding) {
+                        Ok(form) => req.multipart(form),
+                        Err(e) => return refuse(e),
+                    }
+                }
+                BodyEncoding::Raw(media) => {
+                    let file = match crate::files::file_arg(body, "body") {
+                        Ok(f) => f,
+                        Err(e) => return refuse(e),
+                    };
+                    // A range (`image/*`) is what the API takes, not what this is.
+                    let fallback = if media.contains('*') { "application/octet-stream" } else { media };
+                    let mime = file.content_type.as_deref().unwrap_or(fallback);
+                    if http::HeaderValue::from_str(mime).is_err() {
+                        return refuse(format!("body.content_type {mime:?} is not a media type; nothing was sent"));
+                    }
+                    if !typed {
+                        req = req.header(reqwest::header::CONTENT_TYPE, mime);
+                    }
+                    req.body(file.bytes)
+                }
+            };
         }
 
         if let Some(d) = deadline {
@@ -305,26 +377,32 @@ impl Executor {
         };
         let resp = match req.send().await {
             Ok(r) => r,
-            Err(e) if deadline.is_some() && e.is_timeout() => return Ok(timed_out()),
+            Err(e) if deadline.is_some() && e.is_timeout() => return Ok((timed_out(), None)),
             // `{:#}` keeps the cause, e.g. why a redirect was refused.
-            Err(e) => return Ok(json!({"error": format!("transport error: {:#}", anyhow::Error::from(e))})),
+            Err(e) => return refuse(format!("transport error: {:#}", anyhow::Error::from(e))),
         };
         let status = resp.status().as_u16();
-        let text = match crate::http_upstream::read_capped(resp, crate::http_upstream::MAX_RESPONSE_BYTES).await {
+        let content_type =
+            resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = match crate::http_upstream::read_capped_bytes(resp, crate::http_upstream::MAX_RESPONSE_BYTES).await {
             Ok(t) => t,
-            Err(e) if deadline.is_some() && crate::http_upstream::is_timeout(&e) => return Ok(timed_out()),
+            Err(e) if deadline.is_some() && crate::http_upstream::is_timeout(&e) => return Ok((timed_out(), None)),
             // The status is in the text, not the `status` field: that field means
             // "the upstream answered", and a composite would take a write whose
             // reply was lost for one that is safe to re-run.
             Err(e) => {
-                return Ok(json!({"error": format!(
+                return refuse(format!(
                     "upstream response unreadable (HTTP {status}): {e:#}. {}",
                     crate::upstream::TIMEOUT_GUIDANCE
-                )}))
+                ))
             }
         };
+        if let Some(a) = crate::files::attachment(&op.op_id, content_type.as_deref(), &bytes) {
+            return Ok((json!({"status": status, "body": a.note, "truncated": a.block.is_none()}), a.block));
+        }
+        let text = String::from_utf8_lossy(&bytes);
         let (body_out, truncated) = format_body(&text, self.result_format);
-        Ok(json!({"status": status, "body": body_out, "truncated": truncated}))
+        Ok((json!({"status": status, "body": body_out, "truncated": truncated}), None))
     }
 }
 
@@ -507,7 +585,8 @@ mod tests {
         crate::crypto::install_provider();
         let spec = Spec::from_value(json!({"paths": {path: {"get": {"operationId": "Op"}}}})).unwrap();
         let ex = Executor::new(base, String::new().into(), None, vec![], ResultFormat::Raw).unwrap();
-        ex.execute(&spec, spec.get("Op").unwrap(), &args["path_params"], &json!({}), &Value::Null, &[], deadline).await.unwrap()
+        let args = Args { path: &args["path_params"], query: &Value::Null, headers: &Value::Null, body: &Value::Null };
+        ex.execute(&spec, spec.get("Op").unwrap(), args, &[], deadline).await.unwrap().0
     }
 
     #[tokio::test]
@@ -531,5 +610,114 @@ mod tests {
         let r = call_at(&cut, "/x", json!({}), None).await;
         assert!(r["error"].as_str().is_some_and(|e| e.contains("may or may not have")), "{r}");
         assert!(r.get("status").is_none(), "no status, or a composite takes the write for one that is safe to repeat: {r}");
+    }
+
+    /// Run `op` (a POST at `/x`) with these arguments: the result, and what the
+    /// server got.
+    async fn post(
+        op: Value,
+        args: Value,
+        config: &[(&str, &str)],
+        overlay: &[(&str, &str)],
+        reply: fn() -> crate::testserver::Reply,
+    ) -> ((Value, Option<Value>), Vec<crate::testserver::Received>) {
+        crate::crypto::install_provider();
+        let srv = crate::testserver::spawn(move |_, _| reply()).await;
+        let mut op = op;
+        op["operationId"] = json!("Op");
+        let owned = |h: &[(&str, &str)]| h.iter().map(|(k, v)| (k.to_string(), SecretString::from(*v))).collect::<Vec<_>>();
+        let mut spec = Spec::from_value(json!({"paths": {"/x": {"post": op}}})).unwrap();
+        spec.withhold_headers(config.iter().map(|(k, _)| k.to_string()));
+        let ex = Executor::new(&srv.url(), "key".to_string().into(), None, owned(config), ResultFormat::Json).unwrap();
+        let parts = Args { path: &args["path_params"], query: &args["query_params"], headers: &args["header_params"], body: &args["body"] };
+        let r = ex.execute(&spec, spec.get("Op").unwrap(), parts, &owned(overlay), None).await.unwrap();
+        (r, srv.seen())
+    }
+
+    fn ok() -> crate::testserver::Reply {
+        crate::testserver::Reply::json("{}")
+    }
+
+    #[tokio::test]
+    async fn declared_headers_are_sent_and_no_others() {
+        let op = json!({"parameters": [
+            {"name": "If-Match", "in": "header"}, {"name": "Prefer", "in": "header"},
+            {"name": "X-Version", "in": "header"}, {"name": "Authorization", "in": "header"}]});
+        let args = json!({"header_params": {"if-match": "\"v1\"", "Prefer": ["a", "b"]}});
+        let (_, seen) = post(op.clone(), args, &[("X-Version", "7")], &[("Prefer", "overlay")], ok).await;
+        assert_eq!(seen[0].header("If-Match"), Some("\"v1\""));
+        assert_eq!(seen[0].header("X-Version"), Some("7"), "the config's still goes out");
+        let prefer: Vec<_> = seen[0].headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("prefer")).collect();
+        assert_eq!(prefer.len(), 1, "{prefer:?}");
+        assert_eq!(prefer[0].1, "overlay", "an overlay's header wins");
+
+        // the config's, the key, one the spec never named, and one that would split the request
+        for (name, value) in [("X-Version", "8"), ("Authorization", "Bearer x"), ("X-Admin", "1"), ("If-Match", "a\r\nX-Admin: 1")] {
+            let args = json!({"header_params": {name: value}});
+            let ((r, _), seen) = post(op.clone(), args, &[("X-Version", "7")], &[], ok).await;
+            assert!(r["error"].as_str().is_some_and(|e| e.contains(name) && e.contains("nothing was sent")), "{name}: {r}");
+            assert!(seen.is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_multipart_body_is_sent_as_one() {
+        let op = json!({"requestBody": {"content": {"multipart/form-data": {
+            "encoding": {"link": {"style": "deepObject", "explode": true}},
+            "schema": {"type": "object", "properties": {
+                "file": {"type": "string", "format": "binary"}, "docs": {"type": "array", "items": {"type": "string", "format": "binary"}},
+                "purpose": {"type": "string"}, "tags": {"type": "array"}, "meta": {"type": "object"}, "link": {"type": "object"}}}}}}});
+        let args = json!({"body": {
+            "file": {"base64": "aGVsbG8=", "filename": "a \"b\".png", "content_type": "image/png"}, "docs": ["one", {"text": "two"}],
+            "purpose": "logo", "tags": ["x", "y"], "meta": {"k": 1}, "link": {"create": true}, "gone": null}});
+        // a configured content type can't name the boundary, so it must not go out
+        let ((r, _), seen) = post(op.clone(), args, &[("Content-Type", "multipart/form-data")], &[], ok).await;
+        assert_eq!(r["status"], 200, "{r}");
+        let types: Vec<_> = seen[0].headers.iter().filter(|(k, _)| k == "content-type").collect();
+        assert!(types.len() == 1 && types[0].1.starts_with("multipart/form-data; boundary="), "{types:?}");
+        let body = &seen[0].body;
+        for want in [
+            "name=\"file\"; filename=\"a \\\"b\\\".png\"\r\nContent-Type: image/png\r\n\r\nhello\r\n",
+            "name=\"docs\"; filename=\"docs\"\r\nContent-Type: application/octet-stream\r\n\r\none\r\n",
+            "\r\n\r\ntwo\r\n",
+            "name=\"purpose\"\r\n\r\nlogo\r\n",
+            "name=\"tags\"\r\n\r\nx\r\n",
+            "name=\"tags\"\r\n\r\ny\r\n",
+            "name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"k\":1}\r\n",
+            "name=\"link[create]\"\r\n\r\ntrue\r\n",
+        ] {
+            assert!(body.contains(want), "missing {want:?} in {body}");
+        }
+        assert!(!body.contains("gone"), "{body}");
+
+        let ((r, _), seen) = post(op, json!({"body": {"file": {"base64": "%%"}}}), &[], &[], ok).await;
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("body.file.base64")), "{r}");
+        assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_raw_body_is_sent_as_its_bytes() {
+        let op = |media: &str, schema: Value| json!({"requestBody": {"content": {media: {"schema": schema}}}});
+        let binary = json!({"type": "string", "format": "binary"});
+        let (_, seen) = post(op("application/octet-stream", binary.clone()), json!({"body": {"base64": "aGk="}}), &[], &[], ok).await;
+        assert_eq!((seen[0].body.as_str(), seen[0].header("content-type")), ("hi", Some("application/octet-stream")));
+        let (_, seen) = post(op("text/plain", json!({"type": "string"})), json!({"body": "# hi & bye"}), &[], &[], ok).await;
+        assert_eq!((seen[0].body.as_str(), seen[0].header("content-type")), ("# hi & bye", Some("text/plain")));
+        let png = json!({"body": {"base64": "aGk=", "content_type": "image/png"}});
+        let (_, seen) = post(op("image/*", binary), png, &[], &[], ok).await;
+        assert_eq!(seen[0].header("content-type"), Some("image/png"));
+        // what was form-encoded before still is
+        let (_, seen) = post(op("application/x-www-form-urlencoded", json!({"type": "object"})), json!({"body": {"a": {"b": 1}}}), &[], &[], ok).await;
+        assert_eq!(seen[0].body, "a%5Bb%5D=1");
+    }
+
+    #[tokio::test]
+    async fn a_binary_response_keeps_its_bytes() {
+        let png = || crate::testserver::Reply::binary("image/png", b"\x89PNG\r\n\xff");
+        let ((r, block), _) = post(json!({}), json!({}), &[], &[], png).await;
+        assert_eq!(r["body"], "[image/png, 7 bytes: attached to this result]");
+        assert_eq!(block.unwrap(), json!({"type": "image", "data": "iVBORw0K/w==", "mimeType": "image/png"}));
+        let ((r, block), _) = post(json!({}), json!({}), &[], &[], || crate::testserver::Reply::json("{\"a\":1}")).await;
+        assert_eq!((r["body"].clone(), block), (json!({"a": 1}), None));
     }
 }

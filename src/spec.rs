@@ -46,6 +46,27 @@ impl Operation {
     }
 }
 
+/// Header names an agent never sets: OpenAPI ignores the first three as
+/// parameters, and the rest are the HTTP client's or the connection's.
+const RESERVED_HEADERS: [&str; 15] = [
+    "accept", "content-type", "authorization", "host", "content-length", "transfer-encoding", "connection",
+    "keep-alive", "te", "trailer", "upgrade", "expect", "cookie", "user-agent", "proxy-authorization",
+];
+
+const MULTIPART: &str = "multipart/form-data";
+
+/// How a request body goes on the wire.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyEncoding {
+    Json,
+    /// `application/x-www-form-urlencoded`, and the default.
+    Form,
+    /// `multipart/form-data`, with the media type's `encoding` map.
+    Multipart(Value),
+    /// The bytes themselves, as this media type.
+    Raw(String),
+}
+
 /// How one query parameter's value is serialized onto the wire. Arrays are the
 /// only interesting case — scalars are always `key=value` — and different specs
 /// disagree: `Repeated` is the OpenAPI 3 default (`form`+`explode`, e.g. GitHub);
@@ -69,6 +90,9 @@ pub struct Spec {
     /// array-query serialization (2.0 defaults to csv; 3.x to repeated keys).
     swagger2: bool,
     root: Value,
+    /// Header parameters the agent is not offered: what the config sends, and
+    /// what the spec's own security schemes use for a credential.
+    withheld_headers: Vec<String>,
     pub operations: Vec<Operation>,
     by_id: HashMap<String, usize>,
 }
@@ -138,7 +162,33 @@ impl Spec {
         }
         let by_id = operations.iter().enumerate().map(|(i, o)| (o.op_id.clone(), i)).collect();
         let swagger2 = root.get("swagger").is_some();
-        Ok(Spec { title, version, swagger2, root, operations, by_id })
+        let withheld_headers = credential_headers(&root);
+        Ok(Spec { title, version, swagger2, root, withheld_headers, operations, by_id })
+    }
+
+    /// Leave these header parameters out of the tools: the config sends them.
+    pub fn withhold_headers(&mut self, names: impl IntoIterator<Item = String>) {
+        self.withheld_headers.extend(names);
+    }
+
+    /// The header parameters the agent may set on an operation. Nothing else it
+    /// sends as a header reaches the upstream.
+    pub fn header_params(&self, op: &Operation) -> Vec<String> {
+        let params = op.raw.get("parameters").and_then(Value::as_array);
+        params
+            .into_iter()
+            .flatten()
+            .map(|p| deref(&self.root, p))
+            .filter(|p| p.get("in").and_then(Value::as_str) == Some("header"))
+            .filter_map(|p| p.get("name").and_then(Value::as_str))
+            .filter(|n| self.offers_header(n))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn offers_header(&self, name: &str) -> bool {
+        !RESERVED_HEADERS.iter().any(|r| name.eq_ignore_ascii_case(r))
+            && !self.withheld_headers.iter().any(|w| name.eq_ignore_ascii_case(w))
     }
 
     pub fn get(&self, op_id: &str) -> Option<&Operation> {
@@ -212,10 +262,11 @@ impl Spec {
     /// `resolve` expands `$ref`s inline (get_tool_details); skipping it keeps load
     /// O(op) for huge specs — refs are expanded lazily on demand.
     pub fn body_schema(&self, op: &Operation, resolve: bool) -> Value {
-        let rb = op.raw.get("requestBody").cloned().unwrap_or(Value::Null);
+        let rb = op.raw.get("requestBody").unwrap_or(&Value::Null);
         // `resolve` expands $refs inline (needed for get_tool_details); skipping it
         // keeps load O(op) for huge specs — refs are expanded lazily on demand.
-        let rb = if resolve { self.resolve(&rb) } else { rb };
+        // The body's own ref is followed either way, or it would look absent.
+        let rb = if resolve { self.resolve(rb) } else { deref(&self.root, rb).clone() };
         let content = rb.get("content").and_then(Value::as_object);
         let Some(content) = content else { return Value::Null };
         pick_media(content)
@@ -237,10 +288,13 @@ impl Spec {
             return pick_media(content).map(|(k, _)| k.clone());
         }
         let params = op.raw.get("parameters")?.as_array()?;
-        let has_body = params
-            .iter()
-            .any(|p| deref(&self.root, p).get("in").and_then(Value::as_str) == Some("body"));
-        if !has_body {
+        let is_in = |p: &Value, place: &str| p.get("in").and_then(Value::as_str) == Some(place);
+        let params: Vec<&Value> = params.iter().map(|p| deref(&self.root, p)).collect();
+        // Swagger 2.0 allows a file only in a multipart form.
+        if params.iter().any(|p| is_in(p, "formData") && crate::files::is_file(p)) {
+            return Some(MULTIPART.to_string());
+        }
+        if !params.iter().any(|p| is_in(p, "body")) {
             return None;
         }
         let consumes: Vec<&str> = op
@@ -252,6 +306,65 @@ impl Spec {
             .unwrap_or_default();
         let json = consumes.iter().find(|m| m.contains("json"));
         Some(json.or(consumes.first()).copied().unwrap_or("application/json").to_string())
+    }
+
+    /// How an operation's body goes on the wire. `declared` is its schema as the
+    /// spec has it ([`Spec::declared_body`]).
+    pub fn body_encoding(&self, op: &Operation, declared: &Value) -> BodyEncoding {
+        let media = self.body_media_type(op).unwrap_or_default();
+        if media.contains("json") {
+            BodyEncoding::Json
+        } else if media.starts_with(MULTIPART) {
+            let content = op.raw.get("requestBody").and_then(|rb| deref(&self.root, rb).get("content"));
+            let encoding = content.and_then(Value::as_object).and_then(pick_media).and_then(|(_, m)| m.get("encoding"));
+            BodyEncoding::Multipart(encoding.cloned().unwrap_or(Value::Null))
+        } else if !media.is_empty()
+            && !media.contains("x-www-form-urlencoded")
+            && (declared.is_null()
+                || crate::files::is_file(declared)
+                || declared.get("type").and_then(Value::as_str) == Some("string"))
+        {
+            BodyEncoding::Raw(media)
+        } else {
+            BodyEncoding::Form // Stripe and most legacy APIs
+        }
+    }
+
+    /// The body's schema as the spec declares it, `$ref`s followed: the request
+    /// body's, or for Swagger 2.0 its `in: body` or `in: formData` parameters'.
+    pub fn declared_body(&self, op: &Operation) -> Value {
+        let params = self.resolve(op.raw.get("parameters").unwrap_or(&Value::Null));
+        self.body_of(op, params.as_array().map_or(&[], Vec::as_slice), true)
+    }
+
+    fn body_of(&self, op: &Operation, params: &[Value], resolve: bool) -> Value {
+        let mut body = self.body_schema(op, resolve); // OpenAPI 3.0 requestBody
+        let mut form_props = serde_json::Map::new();
+        let mut form_req: Vec<&str> = Vec::new();
+        for p in params {
+            let Some(name) = p.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else { continue };
+            match p.get("in").and_then(Value::as_str) {
+                // Swagger 2.0 body/form
+                Some("body") => {
+                    let s = p.get("schema").cloned().unwrap_or(Value::Null);
+                    body = if resolve { self.resolve(&s) } else { s };
+                }
+                Some("formData") => {
+                    form_props.insert(name.to_string(), param_prop(p));
+                    if p.get("required").and_then(Value::as_bool).unwrap_or(false) {
+                        form_req.push(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if body.is_null() && !form_props.is_empty() {
+            body = json!({"type": "object", "properties": Value::Object(form_props)});
+            if !form_req.is_empty() {
+                body["required"] = json!(form_req);
+            }
+        }
+        body
     }
 
     /// Per-query-parameter wire serialization, resolved from each parameter's
@@ -315,8 +428,9 @@ impl Spec {
         }
     }
 
-    /// A tool input schema describing the {path_params, query_params, body}
-    /// envelope the caller uses. path/query params are surfaced as real named
+    /// A tool input schema describing the {path_params, query_params, header_params,
+    /// body} envelope the caller uses, with only the parts the operation takes
+    /// for the last two. Its params are surfaced as real named
     /// properties (with their spec descriptions), and the body schema is resolved
     /// inline. Handles BOTH OpenAPI 3.0 (`requestBody`) and Swagger 2.0 (`in: body`
     /// / `in: formData` parameters). This is what get_tool_details shows for a
@@ -343,9 +457,8 @@ impl Spec {
         let mut path_req: Vec<String> = Vec::new();
         let mut query_props = serde_json::Map::new();
         let mut query_req: Vec<String> = Vec::new();
-        let mut form_props = serde_json::Map::new();
-        let mut form_req: Vec<String> = Vec::new();
-        let mut body = self.body_schema(op, resolve); // OpenAPI 3.0 requestBody
+        let mut header_props = serde_json::Map::new();
+        let mut header_req: Vec<String> = Vec::new();
 
         for p in params {
             let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -366,37 +479,65 @@ impl Spec {
                         query_req.push(name);
                     }
                 }
-                // Swagger 2.0 body/form (OpenAPI 3.0 uses requestBody, handled above)
-                "body" => {
-                    let s = p.get("schema").cloned().unwrap_or(Value::Null);
-                    body = if resolve { self.resolve(&s) } else { s };
-                }
-                "formData" => {
-                    form_props.insert(name.clone(), param_prop(p));
+                "header" if self.offers_header(&name) => {
+                    header_props.insert(name.clone(), param_prop(p));
                     if required {
-                        form_req.push(name);
+                        header_req.push(name);
                     }
                 }
-                _ => {} // header / cookie params are set via config, not agent args
-            }
-        }
-        if body.is_null() && !form_props.is_empty() {
-            body = json!({"type": "object", "properties": Value::Object(form_props)});
-            if !form_req.is_empty() {
-                body["required"] = json!(form_req);
+                _ => {} // a body or form field (`body_of`), a withheld header, a cookie
             }
         }
 
+        let mut body = self.body_of(op, params, resolve);
+        let encoding = self.body_encoding(op, &body);
+        if body.is_null() && matches!(op.method.as_str(), "post" | "put" | "patch") && self.body_media_type(op).is_some() {
+            // Declared with no schema: anything goes, but it does take one. Not
+            // on a GET, where a body means nothing and GitHub's spec has one.
+            body = match &encoding {
+                BodyEncoding::Raw(media) => json!({"type": "string", "format": "binary", "description": format!("The request body, sent as {media}.")}),
+                _ => json!({"description": "The request body."}),
+            };
+        }
+        if matches!(encoding, BodyEncoding::Multipart(_) | BodyEncoding::Raw(_)) {
+            crate::files::describe_files(&mut body);
+        }
+
+        // `path_params` and `query_params` are always there, as they have been;
+        // the other two only when the operation has them. `body: null` in
+        // particular is not a schema, and strict clients refuse the tool for it.
+        let mut properties = serde_json::Map::new();
+        properties.insert("path_params".into(), param_object(path_props, path_req, "Values for {placeholders} in the path."));
+        properties.insert("query_params".into(), param_object(query_props, query_req, "Query-string parameters."));
+        let mut parts = "path_params, query_params, body";
+        if !header_props.is_empty() {
+            parts = "path_params, query_params, header_params, body";
+            properties.insert("header_params".into(), param_object(header_props, header_req, "HTTP request headers."));
+        }
+        if !body.is_null() {
+            properties.insert("body".into(), body);
+        }
         json!({
             "type": "object",
-            "description": format!("{} {} — call via {{path_params, query_params, body}}.", op.method.to_uppercase(), op.path),
-            "properties": {
-                "path_params": param_object(path_props, path_req, "Values for {placeholders} in the path."),
-                "query_params": param_object(query_props, query_req, "Query-string parameters."),
-                "body": body,
-            }
+            "description": format!("{} {} — call via {{{parts}}}.", op.method.to_uppercase(), op.path),
+            "properties": properties,
         })
     }
+}
+
+/// The headers a spec's `apiKey` security schemes carry a credential in. Some
+/// specs list the same header as a parameter too, and an agent asked for a
+/// credential makes one up.
+fn credential_headers(root: &Value) -> Vec<String> {
+    let schemes = root.pointer("/components/securitySchemes").or_else(|| root.get("securityDefinitions"));
+    schemes
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(_, s)| deref(root, s))
+        .filter(|s| s.get("in").and_then(Value::as_str) == Some("header"))
+        .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
 }
 
 /// Follow a local `$ref` (`#/a/b`) to its target. Segments are JSON Pointer
@@ -868,5 +1009,64 @@ mod tests {
         assert_eq!(lookup(&root, "#/a~0b/0/y"), Some(&json!(2)));
         assert_eq!(lookup(&root, "#/nope"), None);
         assert_eq!(lookup(&root, "other.yaml#/a"), None);
+    }
+
+    #[test]
+    fn an_operation_without_a_body_declares_none() {
+        let s = mini();
+        let shape = |id: &str| s.tool_input_schema(s.get(id).unwrap())["properties"].clone();
+        // `"body": null` isn't a schema, and a strict client drops the tool for it
+        assert!(shape("ListWidgets").get("body").is_none());
+        assert!(shape("ListWidgets").get("header_params").is_none());
+        assert!(shape("CreateWidget")["body"].is_object());
+    }
+
+    #[test]
+    fn a_body_with_no_schema_is_still_offered() {
+        let s = Spec::from_value(json!({"paths": {"/x": {
+            "put": {"operationId": "Raw", "requestBody": {"content": {"application/octet-stream": {}}}},
+            "post": {"operationId": "Any", "requestBody": {"content": {"application/json": {}}}},
+            "get": {"operationId": "Get", "requestBody": {"content": {"application/json": {"examples": {}}}}},
+        }}})).unwrap();
+        let body = |id: &str| s.tool_input_schema(s.get(id).unwrap())["properties"]["body"].clone();
+        assert!(body("Raw")["properties"]["base64"].is_object(), "{}", body("Raw"));
+        assert!(body("Any").is_object() && body("Any").get("type").is_none(), "{}", body("Any"));
+        assert!(s.tool_input_schema(s.get("Get").unwrap())["properties"].get("body").is_none());
+    }
+
+    #[test]
+    fn header_params_are_offered_except_what_is_not_the_agents_to_set() {
+        let header = |name: &str| json!({"name": name, "in": "header", "required": true, "schema": {"type": "string"}});
+        let mut s = Spec::from_value(json!({
+            "paths": {"/x": {"get": {"operationId": "Op", "parameters": [
+                {"$ref": "#/components/parameters/Match"}, header("Authorization"), header("Accept"),
+                header("X-Api-Key"), header("Notion-Version"),
+            ]}}},
+            "components": {
+                "parameters": {"Match": {"name": "If-Match", "in": "header", "required": true, "description": "ETag", "schema": {"type": "string"}}},
+                "securitySchemes": {"k": {"type": "apiKey", "in": "header", "name": "x-api-key"}},
+            },
+        })).unwrap();
+        s.withhold_headers(["notion-version".to_string()]);
+        let op = s.get("Op").unwrap();
+        assert_eq!(s.header_params(op), ["If-Match"]);
+        let schema = s.tool_input_schema(op);
+        assert_eq!(schema["properties"]["header_params"]["required"], json!(["If-Match"]));
+        let props = &schema["properties"]["header_params"]["properties"];
+        assert_eq!(props, &json!({"If-Match": {"type": "string", "description": "ETag"}}));
+        assert!(schema["description"].as_str().unwrap().contains("header_params"));
+    }
+
+    #[test]
+    fn a_swagger2_file_makes_the_form_multipart() {
+        let s = Spec::from_value(json!({"swagger": "2.0", "paths": {"/f": {"post": {"operationId": "Up", "parameters": [
+            {"name": "file", "in": "formData", "type": "file", "required": true, "description": "The scan"},
+            {"name": "note", "in": "formData", "type": "string"}]}}}})).unwrap();
+        let op = s.get("Up").unwrap();
+        assert_eq!(s.body_encoding(op, &s.declared_body(op)), BodyEncoding::Multipart(Value::Null));
+        let body = &s.tool_input_schema(op)["properties"]["body"];
+        assert_eq!(body["properties"]["file"]["type"], json!(["string", "object"]), "`file` is no JSON Schema type");
+        assert!(body["properties"]["file"]["description"].as_str().unwrap().starts_with("The scan"));
+        assert_eq!(body["required"], json!(["file"]));
     }
 }

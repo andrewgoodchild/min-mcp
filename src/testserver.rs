@@ -24,7 +24,7 @@ use hyper::{Request, Response};
 pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
-    pub body: String,
+    pub body: Bytes,
     /// Extra response headers — `Mcp-Session-Id` is the one that matters here.
     pub headers: Vec<(String, String)>,
     /// Hold the request open this long before answering. Awaited by the SERVER,
@@ -36,16 +36,20 @@ pub struct Reply {
 
 impl Reply {
     pub fn json(body: impl Into<String>) -> Self {
-        Reply { status: 200, content_type: "application/json", body: body.into(), headers: vec![], delay: std::time::Duration::ZERO }
+        Reply { status: 200, content_type: "application/json", body: body.into().into(), headers: vec![], delay: std::time::Duration::ZERO }
     }
     pub fn sse(body: impl Into<String>) -> Self {
-        Reply { status: 200, content_type: "text/event-stream", body: body.into(), headers: vec![], delay: std::time::Duration::ZERO }
+        Reply { status: 200, content_type: "text/event-stream", body: body.into().into(), headers: vec![], delay: std::time::Duration::ZERO }
     }
     pub fn status(code: u16) -> Self {
-        Reply { status: code, content_type: "text/plain", body: String::new(), headers: vec![], delay: std::time::Duration::ZERO }
+        Reply { status: code, content_type: "text/plain", body: Bytes::new(), headers: vec![], delay: std::time::Duration::ZERO }
     }
     pub fn text(body: impl Into<String>) -> Self {
-        Reply { status: 200, content_type: "text/plain", body: body.into(), headers: vec![], delay: std::time::Duration::ZERO }
+        Reply { status: 200, content_type: "text/plain", body: body.into().into(), headers: vec![], delay: std::time::Duration::ZERO }
+    }
+    /// A body that isn't text.
+    pub fn binary(content_type: &'static str, body: &'static [u8]) -> Self {
+        Reply { content_type, body: Bytes::from_static(body), ..Reply::text("") }
     }
     pub fn with_header(mut self, k: &str, v: &str) -> Self {
         self.headers.push((k.to_string(), v.to_string()));
@@ -169,7 +173,7 @@ where
                             builder = builder.header(k.as_str(), v.as_str());
                         }
                         let res = builder
-                            .body(Full::new(Bytes::from(reply.body)))
+                            .body(Full::new(reply.body))
                             .expect("build test response");
                         Ok::<_, std::convert::Infallible>(res)
                     }
