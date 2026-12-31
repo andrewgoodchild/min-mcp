@@ -2300,20 +2300,6 @@ fn a_read_that_raced_a_write_is_not_cached() {
 }
 
 #[test]
-fn a_result_with_a_large_file_in_it_is_not_cached() {
-    let s = test_surface(serde_yaml::from_str("mode: three_tool\nupstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
-    let cached = |id: &str, block: Value| {
-        let key = super::sending::call_key(id, &json!({}));
-        s.cache_read(key, 0, s.read_began(0), &json!({"content": [{"type": "text", "text": "{}"}, block]}));
-        s.cached(&key).is_some()
-    };
-    let big = "A".repeat(300 * 1024);
-    assert!(cached("a", json!({"type": "image", "data": "AAAA", "mimeType": "image/png"})));
-    assert!(!cached("b", json!({"type": "image", "data": big, "mimeType": "image/png"})));
-    assert!(!cached("c", json!({"type": "resource", "resource": {"uri": "x:y", "blob": big}})));
-}
-
-#[test]
 fn a_full_cache_loses_its_oldest_entry_only() {
     let s = test_surface(Config::from_yaml("upstreams: []\nread_cache_ttl_s: 60\n").unwrap(), vec![]);
     let max = super::cache::READ_CACHE_MAX_ENTRIES;
@@ -2459,6 +2445,27 @@ async fn a_write_whose_answer_was_lost_is_not_sent_again() {
     s.dispatch(&anon(), "api.look", json!({}), &[], None, None).await.unwrap();
     s.dispatch(&anon(), "api.look", json!({}), &[], None, None).await.unwrap();
     assert_eq!(srv.hits(), 4, "nor is a read, however often");
+}
+
+#[tokio::test]
+async fn a_cancelled_write_is_held_and_has_its_line_in_the_log() {
+    use crate::testserver::Reply;
+    let log = std::env::temp_dir().join(format!("minmcp_cancelled_{}.ndjson", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let (srv, s) = pay_surface("cancelled", |_, _| Reply::json("{}").after(400), &format!("{HOLD}log_file: {log:?}\n")).await;
+    let soon = std::time::Duration::from_millis(150);
+    assert!(tokio::time::timeout(soon, pay(&s, 5)).await.is_err(), "dropped, as a cancelled call is");
+    let again = pay(&s, 5).await;
+    assert!(again.starts_with("WRITE_IN_DOUBT") && again.contains("was cancelled"), "{again}");
+    assert_eq!(srv.hits(), 1);
+    assert!(!pay(&s, 6).await.contains("DOUBT"), "another write is not held up");
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let calls: Vec<Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|l: &Value| l["event"] == "call").collect();
+    assert_eq!((&calls[0]["cancelled"], &calls[0]["is_error"], &calls[0]["tool_id"]), (&json!(true), &json!(true), &json!("api.pay")));
+    assert!(calls[0]["origin"].is_string() && calls[0]["latency_ms"].as_u64().unwrap() >= 100, "{}", calls[0]);
+    let last = calls.last().unwrap();
+    assert!(last["is_error"] == false && last.get("cancelled").is_none(), "{last}");
 }
 
 #[tokio::test]

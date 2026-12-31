@@ -513,7 +513,7 @@ log_file: audit.ndjson
 
 **`lost_write_hold_s`** holds a write from the moment it is sent until its outcome is known. The
 same tool with the same arguments, from any caller, is refused meanwhile with `WRITE_IN_DOUBT`.
-Any answer below 500 settles it. A timeout, a lost connection, a client that hung up, and a 5xx
+Any answer below 500 settles it. A timeout, a lost connection, a call the client cancelled, and a 5xx
 don't: a gateway also sends a 502 or 504 for a request that went through. An upstream that can't be
 reached at all counts as unknown too. Reads, and writes with other arguments, aren't affected.
 What counts as a read is the upstream's own word for it: a `GET`, or `readOnlyHint: true`.
@@ -525,9 +525,20 @@ a restart forgets them, and copies of min-mcp don't share them.
 **`log_before_send`** writes a `send` line, with the tool, the caller and with `log_hmac_key` the
 `args_mac`, before each tool call to an upstream and each further page of one. If the line can't be
 written, the call isn't sent. Reading a resource or a prompt isn't a tool call. The `call` line still follows with how it went, so a `send` with no `call` after it is a
-call that was cut off. It doesn't wait for the disk to survive a power cut.
+call that was cut off when min-mcp itself stopped. It doesn't wait for the disk to survive a power cut.
 
 The code that decides what is held is [formally proved](../proofs/README.md).
+
+#### When the client cancels
+
+A client cancels a call with `notifications/cancelled`, or since 2026-07-28 over HTTP by closing
+the connection. min-mcp then stops waiting and passes it on: an MCP upstream gets
+`notifications/cancelled` in turn, or sees its connection close, and so does the API behind a spec.
+A composite takes no further steps.
+
+**Cancelling doesn't undo anything.** The upstream may have finished already, or may ignore it. So a
+cancelled write counts as one that may have gone through: `lost_write_hold_s` holds it, and its
+`call` line in the audit log has `cancelled: true`. Without that setting, the agent can send it again.
 
 #### Asking first (`lost_write_confirm`)
 

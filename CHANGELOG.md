@@ -12,6 +12,9 @@ All notable changes to min-mcp. Format loosely follows
   rather than only refusing it. Works with clients that support MCP elicitation, from before and
   after 2026-07-28; for others nothing changes. One yes sends one repeat of that one write, which
   is part of what is proved about `lost_write_hold_s`. Off by default.
+- **Cancelling a call reaches the upstream.** Before, min-mcp ignored a client's cancellation and the
+  upstream carried on. A cancelled write may still have gone through, so `lost_write_hold_s` holds it,
+  and its `call` line in the audit log has `cancelled: true`.
 - **Header parameters from the spec.** An operation's `in: header` parameters are offered to the
   agent as `header_params`; before, they were dropped without a word, even required ones. Headers
   the config or an overlay sends, and credentials, are not offered.
