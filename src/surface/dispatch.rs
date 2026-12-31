@@ -46,6 +46,27 @@ fn request_headers(templates: &[(String, SecretString)], args: &Value) -> Vec<(S
     templates.iter().map(|(k, v)| (k.clone(), resolve_generators(v.expose_secret(), &args_hash).into())).collect()
 }
 
+/// The `call` line of a call that was sent. One nobody waits for any more, since
+/// the client cancelled it, still gets its line: it may have taken effect.
+struct CallLine<'a> {
+    surface: &'a Surface,
+    caller: &'a Caller,
+    started: Instant,
+    /// Set while the call is out; taken when it ends as calls do.
+    fields: Option<Value>,
+}
+
+impl Drop for CallLine<'_> {
+    fn drop(&mut self) {
+        if let Some(mut fields) = self.fields.take() {
+            fields["is_error"] = json!(true);
+            fields["cancelled"] = json!(true);
+            fields["latency_ms"] = json!(self.started.elapsed().as_millis() as u64);
+            self.surface.log_event(self.caller, "call", fields);
+        }
+    }
+}
+
 impl Surface {
     /// `meta` is the client's request `_meta`, as [`crate::modern::forward_meta`]
     /// left it, for the upstream call made on the client's behalf.
@@ -93,7 +114,7 @@ impl Surface {
             ));
         };
         let t = visible.tool().clone();
-        let (idx, original_name, read_only) = (t.upstream_idx, t.name.clone(), t.read_only);
+        let (idx, read_only) = (t.upstream_idx, t.read_only);
         // One overlay lookup for the whole call path: limits, the guards below,
         // the response transform, and the cache all read from this.
         let overlay = self.config.overlay_for(tool_id);
@@ -204,6 +225,7 @@ impl Surface {
         let from_cache = cached.is_some();
         let began = self.read_began(idx); // before the read goes out
         let mut _bust = None;
+        let mut line = CallLine { surface: self, caller, started, fields: None };
         let mut was_probe = false;
         let mut reach = Reach::Answered;
         let mut result = match cached {
@@ -258,6 +280,9 @@ impl Surface {
                             return Ok(refusal);
                         }
                     };
+                    if self.log.is_some() {
+                        line.fields = Some(self.call_fields(&t, args_mac.as_deref(), authz));
+                    }
                     let called = self.upstreams[idx].call_tool(permit, call_args, &extra_headers, meta, deadline).await;
                     self.sent(sending, &called);
                     called
@@ -381,22 +406,27 @@ impl Surface {
         // origin are real work on a large payload and there is nowhere to write
         // them when no audit sink is configured.
         if self.log.is_some() {
-            let b = &self.upstreams[idx];
-            let mut fields = json!({
-                "tool_id": tool_id, "upstream": b.name(), "origin": b.origin(&original_name),
-                "is_error": is_error, "cached": from_cache,
-                "latency_ms": started.elapsed().as_millis() as u64,
-                "result_bytes": json_len(&result),
-            });
-            if let Some(mac) = args_mac {
-                fields["args_mac"] = json!(mac);
-            }
-            if let Some(a) = authz {
-                fields["authz"] = json!(a);
-            }
+            let mut fields = line.fields.take().unwrap_or_else(|| self.call_fields(&t, args_mac.as_deref(), authz));
+            fields["is_error"] = json!(is_error);
+            fields["cached"] = json!(from_cache);
+            fields["latency_ms"] = json!(started.elapsed().as_millis() as u64);
+            fields["result_bytes"] = json!(json_len(&result));
             self.log_event(caller, "call", fields);
         }
         Ok((result, reach))
+    }
+
+    /// What a `call` line says of the call itself, however it went.
+    fn call_fields(&self, t: &ToolDef, args_mac: Option<&str>, authz: Option<&str>) -> Value {
+        let b = &self.upstreams[t.upstream_idx];
+        let mut fields = json!({"tool_id": t.id(), "upstream": b.name(), "origin": b.origin(&t.name)});
+        if let Some(mac) = args_mac {
+            fields["args_mac"] = json!(mac);
+        }
+        if let Some(a) = authz {
+            fields["authz"] = json!(a);
+        }
+        fields
     }
 
     /// Ask the external authorizer about this call, if one is configured, and

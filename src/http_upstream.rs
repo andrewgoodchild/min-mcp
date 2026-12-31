@@ -41,6 +41,9 @@ const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// but projection and overlays need the whole body, so this is generous.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
+/// How long a cancellation notice may take. Nobody waits for it.
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Read a response body as text, refusing past `max` bytes: early, by the
 /// declared length, or as the stream crosses it.
 pub async fn read_capped(resp: reqwest::Response, max: usize) -> Result<String> {
@@ -114,6 +117,49 @@ pub struct HttpUpstream {
     /// the last page is in, so a tool that drops an annotation loses the header
     /// and a call made mid-listing still has the old ones.
     listing_headers: Mutex<HashMap<String, Vec<ParamHeader>>>,
+}
+
+/// A request out to a legacy server, which must be told to stop work on it: to
+/// that revision a closed connection doesn't mean the call is cancelled. (Since
+/// 2026-07-28 it does, and dropping the request closes it.)
+struct Outstanding<'a> {
+    up: &'a HttpUpstream,
+    id: i64,
+    bearer: Option<String>,
+    /// Off once it was answered, or failed for a reason other than time.
+    on: bool,
+}
+
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        if !self.on {
+            return;
+        }
+        let params = json!({"requestId": self.id, "reason": "min-mcp: the call was cancelled or timed out"});
+        let mut rb = self.up.post(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}));
+        if let Some(b) = self.bearer.take() {
+            rb = rb.bearer_auth(b);
+        }
+        runtime.spawn(rb.timeout(CANCEL_TIMEOUT).send()); // best effort
+    }
+}
+
+/// Puts the old session back unless a new one was agreed. A caller that is
+/// cancelled half-way would otherwise leave none, which no later call repairs:
+/// it takes a refused session to start a new handshake.
+struct Handshake<'a> {
+    up: &'a HttpUpstream,
+    old: Option<String>,
+    done: bool,
+}
+
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            *lock(&self.up.session_id) = self.old.take();
+        }
+    }
 }
 
 impl HttpUpstream {
@@ -215,7 +261,10 @@ impl HttpUpstream {
             return Ok(()); // someone else already re-initialized
         }
         crate::log_warn!("upstream {} forgot our session (HTTP 404); re-initializing", self.name);
-        self.initialize().await
+        let mut handshake = Handshake { up: self, old: seen, done: false };
+        self.initialize().await?;
+        handshake.done = true;
+        Ok(())
     }
 
     /// Common POST wiring: auth headers, then what the era requires. Legacy:
@@ -302,6 +351,12 @@ impl HttpUpstream {
         let bearer = self.bearer().await?;
         let had_session = self.session().is_some();
         let mut rb = self.post(frame);
+        let mut outstanding = Outstanding {
+            up: self,
+            id,
+            bearer: bearer.clone(),
+            on: !self.is_modern() && method != "initialize",
+        };
         if let Some(b) = bearer {
             rb = rb.bearer_auth(b);
         }
@@ -313,6 +368,7 @@ impl HttpUpstream {
             Ok(r) => r,
             Err(e) if deadline.is_some() && e.is_timeout() => return Err(timed_out()),
             Err(e) => {
+                outstanding.on &= e.is_timeout();
                 return Err(e).with_context(|| format!("POST {method} to {}", self.url));
             }
         };
@@ -331,8 +387,12 @@ impl HttpUpstream {
         let text = match read_capped(resp, MAX_RESPONSE_BYTES).await {
             Ok(t) => t,
             Err(e) if deadline.is_some() && is_timeout(&e) => return Err(timed_out()),
-            Err(e) => return Err(e).with_context(|| format!("reading upstream {}'s reply to {method}", self.name)),
+            Err(e) => {
+                outstanding.on &= is_timeout(&e);
+                return Err(e).with_context(|| format!("reading upstream {}'s reply to {method}", self.name));
+            }
         };
+        outstanding.on = false;
         if status == reqwest::StatusCode::NOT_FOUND && had_session && method != "initialize" {
             return Err(anyhow::Error::new(SessionExpired));
         }
@@ -1043,5 +1103,89 @@ mod tests {
             up.rpc("tools/call", json!({"name": "q", "arguments": {"region": "eu"}}), None).await.unwrap();
             assert_eq!(srv.seen().last().unwrap().header("Mcp-Param-Region"), sent);
         }
+    }
+
+    // --- a call that is let go of ---------------------------------------------
+
+    /// Requests of `method` the server has got, once there is one or a second is up.
+    async fn got(srv: &testserver::TestServer, method: &str) -> Vec<Received> {
+        for _ in 0..50 {
+            let found: Vec<_> = srv.seen().into_iter().filter(|r| r.body.contains(&format!(r#""method":"{method}""#))).collect();
+            if !found.is_empty() {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        vec![]
+    }
+
+    #[tokio::test]
+    async fn a_legacy_server_is_told_of_a_cancelled_call_and_a_modern_one_sees_it_close() {
+        for modern in [false, true] {
+            let srv = testserver::spawn(move |_, got| {
+                if got.body.contains("server/discover") {
+                    return if modern {
+                        Reply::json(r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"]}}"#)
+                    } else {
+                        legacy_refusal()
+                    };
+                }
+                if got.body.contains(r#""method":"initialize""#) {
+                    return Reply::json(r#"{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18"}}"#).with_header("Mcp-Session-Id", "s1");
+                }
+                if got.body.contains("notifications/") {
+                    return Reply::status(202);
+                }
+                Reply::json("{}").after(5000)
+            })
+            .await;
+            let up = connect_to(&srv.url(), "").await.expect("connect");
+            let call = up.rpc("tools/call", json!({"name": "slow"}), None);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(200), call).await.is_err());
+            let told = got(&srv, "notifications/cancelled").await;
+            if modern {
+                assert!(told.is_empty(), "closing the stream says it");
+                continue;
+            }
+            assert_eq!(told[0].header("mcp-session-id"), Some("s1"));
+            let call: Value = serde_json::from_str(&got(&srv, "tools/call").await[0].body).unwrap();
+            let notice: Value = serde_json::from_str(&told[0].body).unwrap();
+            assert_eq!(notice["params"]["requestId"], call["id"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_cancelled_while_it_renews_the_session_does_not_lose_it_for_the_others() {
+        // The first session is forgotten at once, and the first renewal hangs.
+        let renewals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = renewals.clone();
+        let srv = testserver::spawn(move |_, got| {
+            if got.body.contains("server/discover") {
+                return legacy_refusal();
+            }
+            if got.body.contains(r#""method":"initialize""#) {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                let reply = Reply::json(r#"{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18"}}"#).with_header("Mcp-Session-Id", &format!("s{i}"));
+                return if i == 1 { reply.after(5000) } else { reply };
+            }
+            if got.body.contains("notifications/") {
+                return Reply::status(202);
+            }
+            match got.header("mcp-session-id") {
+                Some("s2") => {
+                    let id = serde_json::from_str::<Value>(&got.body).unwrap()["id"].clone();
+                    Reply::json(json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}).to_string())
+                }
+                Some(_) => Reply::status(404),
+                None => Reply::status(400), // as the spec has it, and nothing renews on it
+            }
+        })
+        .await;
+        let up = connect_to(&srv.url(), "").await.expect("connect");
+        let first = up.rpc("tools/call", json!({"name": "x"}), None);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), first).await.is_err());
+        assert_eq!(renewals.load(Ordering::SeqCst), 2, "it was renewing when it was dropped");
+        let second = up.rpc("tools/call", json!({"name": "x"}), None).await.expect("renewed again");
+        assert_eq!(second["ok"], true);
     }
 }

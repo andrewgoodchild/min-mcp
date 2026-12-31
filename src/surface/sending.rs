@@ -41,7 +41,7 @@ impl Held {
 }
 
 /// A call on its way to an upstream. Dropped without [`Surface::sent`], as when
-/// a client hangs up, a write stays held: nobody knows what came of it.
+/// the client cancels it or hangs up, a write stays held: nobody knows what came of it.
 pub(super) struct Sending<'a> {
     held: &'a Mutex<Held>,
     /// The number of a held write.
@@ -148,7 +148,7 @@ impl Surface {
                     }
                     return refuse(format!(
                         "WRITE_IN_DOUBT: this same call to {tool_id} was already sent, and what came of it is not \
-                         known: it is still running, or its answer was lost. It may have taken effect, so it was \
+                         known: it is still running, was cancelled, or its answer was lost. It may have taken effect, so it was \
                          not sent again. Check with a read whether it did. The same call is refused for \
                          another ~{s}s; one with other arguments is not."
                     ));

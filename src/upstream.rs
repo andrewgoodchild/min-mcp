@@ -287,6 +287,55 @@ impl Shared {
     }
 }
 
+/// A frame being written. Given up on part-way, by a stall or because the call
+/// was cancelled, it would run into the next one, so the connection goes too.
+struct Frame<'a> {
+    shared: &'a Shared,
+    len: usize,
+    left: usize,
+}
+
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        if self.left > 0 && self.left < self.len {
+            self.shared.fail();
+        }
+    }
+}
+
+/// A request waiting for its answer. Let go of without one, by a timeout or
+/// because the client cancelled the call, it tells the upstream to stop, as MCP
+/// requires of stdio clients: otherwise the upstream finishes the call anyway,
+/// and a retried write runs twice. A late response is then discarded rather
+/// than mis-delivered.
+struct Waiting<'a> {
+    shared: &'a Arc<Shared>,
+    id: i64,
+    method: &'a str,
+    /// The whole request is out. Before that there is nothing to stop.
+    sent: bool,
+    why: &'static str,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // The reader took it out if it was answered, and `fail` if the child is gone.
+        let unanswered = lock(&self.shared.pending).remove(&self.id).is_some();
+        // The spec says the probe and `initialize` must not be cancelled.
+        if !unanswered || !self.sent || matches!(self.method, "initialize" | "server/discover") {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let shared = self.shared.clone();
+        let params = json!({"requestId": self.id, "reason": self.why});
+        // Best effort, and nobody waits for it: the child may not be reading.
+        runtime.spawn(async move {
+            let notice = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params});
+            let _ = Conn::send_line(&shared, &notice, CANCEL_WRITE_TIMEOUT).await;
+        });
+    }
+}
+
 /// One spawned child: its handles, the reader task, and the id counter.
 struct Conn {
     _child: Child,
@@ -383,28 +432,19 @@ impl Conn {
     }
 
     /// Write one frame. The writer lock makes a frame atomic: two concurrent
-    /// callers can never interleave halves of a line.
-    ///
-    /// Bounded by `stall`, applied inside so that giving up is safe: a frame cut
-    /// off part-way would run into the next one, so if any of it was written the
-    /// connection is dropped, not reused.
+    /// callers can never interleave halves of a line. Bounded by `stall`.
     async fn send_line(shared: &Shared, msg: &Value, stall: Duration) -> Result<()> {
         let mut line = serde_json::to_string(msg)?;
         line.push('\n');
         let stuck = || anyhow!("upstream {} stopped reading its stdin", shared.name);
         let mut w = timeout(stall, shared.writer.lock()).await.map_err(|_| stuck())?;
-        let mut rest = line.as_bytes();
-        while !rest.is_empty() {
-            match timeout(stall, w.write(rest)).await {
+        let mut frame = Frame { shared, len: line.len(), left: line.len() }; // let go before the lock
+        while frame.left > 0 {
+            match timeout(stall, w.write(&line.as_bytes()[frame.len - frame.left..])).await {
                 Ok(Ok(0)) => bail!("upstream {} closed its stdin", shared.name),
-                Ok(Ok(n)) => rest = &rest[n..],
+                Ok(Ok(n)) => frame.left -= n,
                 Ok(Err(e)) => return Err(e.into()),
-                Err(_) => {
-                    if rest.len() < line.len() {
-                        shared.fail();
-                    }
-                    return Err(stuck());
-                }
+                Err(_) => return Err(stuck()),
             }
         }
         w.flush().await?;
@@ -415,33 +455,21 @@ impl Conn {
         Self::send_line(&self.shared, &json!({"jsonrpc": "2.0", "method": method, "params": params}), stall).await
     }
 
-    /// Tell the upstream to stop work on a request we gave up on, as MCP requires
-    /// of stdio clients. Without it the upstream finishes the call anyway, so a
-    /// retried write runs twice. Best effort and bounded: a child too wedged to
-    /// read its stdin must not hold the caller past its own deadline. Never for
-    /// the probe or `initialize`, which the spec says must not be cancelled.
-    async fn cancel(&self, id: i64, method: &str) {
-        if matches!(method, "initialize" | "server/discover") {
-            return;
-        }
-        let params = json!({"requestId": id, "reason": "min-mcp: request timed out"});
-        let _ = self.notify("notifications/cancelled", params, CANCEL_WRITE_TIMEOUT).await;
-    }
-
     /// Send a request and await ITS response. The write completes before the
-    /// deadline starts, deliberately: cancelling a stdio write mid-frame would
-    /// leave a partial line in the pipe. On expiry the pending slot is dropped,
-    /// so a late response is discarded rather than mis-delivered.
+    /// deadline starts, deliberately: giving up mid-frame costs the connection.
     async fn request(&self, method: &str, params: Value, deadline: Option<Duration>) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
         lock(&self.shared.pending).insert(id, tx);
+        let mut waiting =
+            Waiting { shared: &self.shared, id, method, sent: false, why: "min-mcp: the client cancelled the call" };
         let params = if self.modern.load(Ordering::Relaxed) { modern::with_meta(params) } else { params };
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(e) = Self::send_line(&self.shared, &frame, WRITE_STALL).await {
             self.shared.fail();
             return Err(e).with_context(|| format!("writing {method} to upstream {}", self.shared.name));
         }
+        waiting.sent = true;
         // The reader may have drained `pending` (child gone) between our
         // insert and this point — its `dead` store happens before that drain,
         // so a failed call always finds it set, and seeing `dead` here means
@@ -449,7 +477,6 @@ impl Conn {
         // this check such a call waits out the full deadline for a reply that
         // cannot come, and the agent sees a timeout instead of a dead upstream.
         if self.shared.dead.load(Ordering::Relaxed) {
-            lock(&self.shared.pending).remove(&id);
             bail!("upstream {} closed its stdout", self.shared.name);
         }
         let name = &self.shared.name;
@@ -470,8 +497,7 @@ impl Conn {
         match timeout(deadline.unwrap_or(REQUEST_TIMEOUT), wait).await {
             Ok(r) => r,
             Err(_) => {
-                lock(&self.shared.pending).remove(&id);
-                self.cancel(id, method).await;
+                waiting.why = "min-mcp: request timed out";
                 Err(match deadline {
                     Some(d) => anyhow::Error::new(TimeoutElapsed { secs: d.as_secs() }),
                     None => anyhow!("upstream {} timed out on {method}", self.shared.name),
@@ -713,6 +739,47 @@ mod tests {
         let _ = std::fs::remove_file(&mark);
         assert!(seen.contains(r#""requestId""#), "the upstream must be told to stop: {seen:?}");
         assert!(!seen.contains("server/discover"), "the silent probe is never cancelled: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_call_let_go_of_is_cancelled_upstream_and_an_answered_one_is_not() {
+        let mark = std::env::temp_dir().join(format!("minmcp_let_go_{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let script = LOOP.replace("DISCOVER", ":").replace(
+            "      esac\n    done",
+            &format!("        *'\"method\":\"notifications/cancelled\"'*) printf '%s\\n' \"$line\" >> {} ;;\n      esac\n    done", mark.display()),
+        );
+        let up = spawn_script(&script).await.expect("spawn");
+        up.list_tools(0).await.expect("list"); // answered
+        let call = up.rpc("tools/call", json!({"name": "slow"}), None);
+        assert!(timeout(Duration::from_millis(200), call).await.is_err(), "dropped while it waits");
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen = std::fs::read_to_string(&mark).unwrap_or_default();
+            if !seen.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_file(&mark);
+        assert_eq!(seen.lines().count(), 1, "{seen}");
+        assert!(seen.contains("the client cancelled the call"), "{seen}");
+        let conn = up.live().expect("the connection outlives the call");
+        assert!(lock(&conn.shared.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_frame_given_up_on_part_way_takes_the_connection_with_it() {
+        // Reads nothing after the listing, so a frame larger than the pipe sticks.
+        let script = LOOP.replace("DISCOVER", ":").replace("tools/list\"'*)", "tools/list\"'*) stop=1;").replace("      esac\n    done", "      esac\n      [ -n \"$stop\" ] && sleep 20\n    done");
+        let up = spawn_script(&script).await.expect("spawn");
+        up.list_tools(0).await.expect("list");
+        let conn = up.live().expect("connected");
+        let big = json!({"name": "x", "arguments": {"s": "a".repeat(1 << 20)}});
+        let cut = timeout(Duration::from_millis(300), conn.request("tools/call", big, None)).await;
+        assert!(cut.is_err(), "still writing when it was dropped");
+        assert!(conn.shared.dead.load(Ordering::Relaxed), "the next frame would have run into it");
+        assert!(lock(&conn.shared.pending).is_empty());
     }
 
     #[tokio::test]

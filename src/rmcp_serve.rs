@@ -185,10 +185,8 @@ impl ServerHandler for MinMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let caller = self.caller(&context)?;
-        let v = self
-            .surface
-            .read_resource(&caller, &request.uri)
-            .await
+        let v = until_cancelled(context.ct.cancelled(), self.surface.read_resource(&caller, &request.uri))
+            .await?
             .map_err(|e| read_error(&e, &request.uri, context.protocol_version()))?;
         let result: ReadResourceResult = serde_json::from_value(v)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -212,10 +210,8 @@ impl ServerHandler for MinMcpServer {
     ) -> Result<GetPromptResponse, ErrorData> {
         let caller = self.caller(&context)?;
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        let v = self
-            .surface
-            .get_prompt(&caller, &request.name, args)
-            .await
+        let v = until_cancelled(context.ct.cancelled(), self.surface.get_prompt(&caller, &request.name, args))
+            .await?
             .map_err(|e| ErrorData::invalid_params(format!("{e:#}"), None))?;
         let result: GetPromptResult = serde_json::from_value(v)
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -253,6 +249,20 @@ impl ServerHandler for MinMcpServer {
         if self.surface.refresh_if_due().await && self.surface.is_passthrough() && !modern {
             let _ = context.peer.notify_tool_list_changed().await;
         }
+        // Not the re-index above: it is for every client, not this one.
+        until_cancelled(context.ct.clone().cancelled_owned(), self.answer(&caller, request, context, modern)).await?
+    }
+}
+
+impl MinMcpServer {
+    /// The answer to a `tools/call`.
+    async fn answer(
+        &self,
+        caller: &Caller,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+        modern: bool,
+    ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
         let args = request.arguments.map(Value::Object).unwrap_or_else(|| json!({}));
         // The client's request `_meta` crosses to the upstream call made on its
@@ -265,7 +275,7 @@ impl ServerHandler for MinMcpServer {
         // isError result (Ok), so the agent can reason about it. Only a failure
         // of min-mcp itself reaches the Err branch; `{:#}` keeps the cause chain.
         let run = async |args: Value, ask: &Ask| {
-            let r = self.surface.call_with_meta(&caller, &name, args, meta.as_ref(), Some(ask)).await;
+            let r = self.surface.call_with_meta(caller, &name, args, meta.as_ref(), Some(ask)).await;
             r.map(|r| value_to_call_result(&r)).map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))
         };
         let reply = request.request_state.map(|state| Reply { state, said: said(request.input_responses.as_ref()) });
@@ -297,6 +307,23 @@ impl ServerHandler for MinMcpServer {
         };
         let ask = Ask::new(false, Some(Reply { state: question.state, said }));
         Ok(run(args, &ask).await?.into())
+    }
+}
+
+/// Run `work` until it is done or the client cancels the request: with
+/// `notifications/cancelled`, or since 2026-07-28 over HTTP by hanging up.
+/// Dropping the work is what stops it. What it had sent upstream is cancelled
+/// there in turn, a write among it stays in doubt, and the `call` line is
+/// written, each by a guard of its own.
+async fn until_cancelled<T>(
+    cancelled: impl std::future::Future<Output = ()>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, ErrorData> {
+    tokio::select! {
+        biased;
+        done = work => Ok(done),
+        // The SDK sends no answer to a cancelled request, so nobody reads this.
+        () = cancelled => Err(ErrorData::internal_error("the request was cancelled", None)),
     }
 }
 

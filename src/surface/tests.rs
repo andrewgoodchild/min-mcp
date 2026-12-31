@@ -2448,6 +2448,27 @@ async fn a_write_whose_answer_was_lost_is_not_sent_again() {
 }
 
 #[tokio::test]
+async fn a_cancelled_write_is_held_and_has_its_line_in_the_log() {
+    use crate::testserver::Reply;
+    let log = std::env::temp_dir().join(format!("minmcp_cancelled_{}.ndjson", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let (srv, s) = pay_surface("cancelled", |_, _| Reply::json("{}").after(400), &format!("{HOLD}log_file: {log:?}\n")).await;
+    let soon = std::time::Duration::from_millis(150);
+    assert!(tokio::time::timeout(soon, pay(&s, 5)).await.is_err(), "dropped, as a cancelled call is");
+    let again = pay(&s, 5).await;
+    assert!(again.starts_with("WRITE_IN_DOUBT") && again.contains("was cancelled"), "{again}");
+    assert_eq!(srv.hits(), 1);
+    assert!(!pay(&s, 6).await.contains("DOUBT"), "another write is not held up");
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let calls: Vec<Value> = lines.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|l: &Value| l["event"] == "call").collect();
+    assert_eq!((&calls[0]["cancelled"], &calls[0]["is_error"], &calls[0]["tool_id"]), (&json!(true), &json!(true), &json!("api.pay")));
+    assert!(calls[0]["origin"].is_string() && calls[0]["latency_ms"].as_u64().unwrap() >= 100, "{}", calls[0]);
+    let last = calls.last().unwrap();
+    assert!(last["is_error"] == false && last.get("cancelled").is_none(), "{last}");
+}
+
+#[tokio::test]
 async fn an_answer_settles_a_write_and_a_5xx_does_not() {
     use crate::testserver::Reply;
     for (status, held) in [(200, false), (400, false), (429, false), (500, true), (502, true), (504, true)] {
