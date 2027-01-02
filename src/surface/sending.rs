@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::backend::Reach;
+use super::confirm::{About, What};
 use crate::gate_core::{permit, Cleared, Permit};
 use crate::write_core::{Answer, Writes};
 
@@ -91,8 +92,8 @@ impl Surface {
         if hold_ms > 0 && !read_only {
             let key = call_key(tool_id, args);
             let refuse = |text: String| Err((text_result(text, true), Reach::NoAnswer));
-            if let Some(reply) = ask.and_then(|a| a.reply.as_ref()) {
-                let about = self.state_key.number(caller, &key, &reply.state, self.uptime_ms());
+            if let Some(reply) = ask.and_then(|a| a.reply.as_ref()).filter(|r| r.about() == About::HeldWrite) {
+                let about = self.state_key.number(caller, &key, reply, self.uptime_ms());
                 let answer = match (about, reply.said) {
                     (None, _) => "invalid",
                     (_, Said::Yes) => "yes",
@@ -137,13 +138,15 @@ impl Surface {
                 Answer::Send(n) => Some(n),
                 Answer::Held(until, n) => {
                     let s = until.saturating_sub(now).div_ceil(1000);
-                    let ask = ask.filter(|a| a.able && may_ask);
+                    let ask = ask.filter(|a| a.able && may_ask && self.config.lost_write_confirm);
                     self.log_event(caller, "write_held", json!({"tool_id": tool_id, "held_for_s": s, "asked": ask.is_some()}));
                     if let Some(ask) = ask {
                         ask.ask(Question {
-                            tool_id: tool_id.to_string(),
-                            sent_s_ago: now.saturating_sub(until.saturating_sub(hold_ms)) / 1000,
-                            state: self.state_key.state(caller, &key, n, now),
+                            what: What::Again {
+                                tool_id: tool_id.to_string(),
+                                sent_s_ago: now.saturating_sub(until.saturating_sub(hold_ms)) / 1000,
+                            },
+                            state: self.state_key.state(About::HeldWrite, caller, &key, n, now),
                         });
                     }
                     return refuse(format!(

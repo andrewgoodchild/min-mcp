@@ -72,7 +72,8 @@ impl std::error::Error for TimeoutElapsed {}
 /// The load-bearing sentence every timeout rendering shares (asserted by the
 /// E2E suite): a timed-out WRITE must never be blindly retried.
 pub const TIMEOUT_GUIDANCE: &str =
-    "The operation may or may not have completed upstream — for writes, check state before retrying.";
+    "The operation may or may not have completed upstream, and may still be running — for writes, check state \
+     before retrying, and if nothing shows yet, check again later.";
 
 /// `tools/list` / `resources/list` / `prompts/list` cursor page params.
 fn cursor_params(cursor: &Option<String>) -> Value {

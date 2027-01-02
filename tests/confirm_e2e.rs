@@ -1,4 +1,4 @@
-//! `lost_write_confirm` over the real binary: how the question reaches a client
+//! `lost_write_confirm`, and `confirm` in an overlay, over the real binary: how the question reaches a client
 //! and the answer comes back is the SDK's doing, and differs between clients
 //! from before 2026-07-28 (the server asks, while the call waits) and since (the
 //! question is the result, and the client calls again).
@@ -17,6 +17,11 @@ use common::BIN;
 /// An API with one write, which loses its first answer: a 504, then 200s.
 /// Returns the config that fronts it, and the count of what it got.
 fn api(name: &str) -> (std::path::PathBuf, Arc<AtomicUsize>) {
+    api_with(name, "")
+}
+
+/// The same, with more in the config.
+fn api_with(name: &str, more: &str) -> (std::path::PathBuf, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -53,7 +58,7 @@ fn api(name: &str) -> (std::path::PathBuf, Arc<AtomicUsize>) {
     let config = dir.join("config.yaml");
     let yaml = format!(
         "lost_write_hold_s: 3600\nlost_write_confirm: true\n\
-         upstreams:\n  - {{name: api, spec: api.json, base_url: \"http://127.0.0.1:{port}\"}}\n"
+         upstreams:\n  - {{name: api, spec: api.json, base_url: \"http://127.0.0.1:{port}\"}}\n{more}"
     );
     std::fs::write(&config, yaml).unwrap();
     (config, hits)
@@ -166,6 +171,99 @@ fn an_older_client_is_asked_while_the_call_waits() {
         assert!(reply["id"] == id && text(&reply).starts_with(expect), "{reply}");
         assert_eq!(hits.load(Ordering::SeqCst), sent);
     }
+}
+
+/// An overlay that asks before every payment.
+const ASKS: &str = "overlays:\n  - tool: api.pay\n    confirm: {message: \"Pay it?\", show: [body.to]}\n";
+
+fn check_first_question(params: &Value, sent_before: bool) {
+    let message = params["message"].as_str().unwrap_or_else(|| panic!("no message in {params}"));
+    let parts: Vec<&str> = message.split("\n\n").collect();
+    assert_eq!((parts[0], parts[parts.len() - 1]), ("Pay it? (api.pay)", "body.to: \"ann\u{fffd}\""));
+    assert_eq!(parts.len(), if sent_before { 3 } else { 2 }, "{message}");
+    assert!(!sent_before || parts[1].starts_with("This same call was already sent "), "{message}");
+    assert_eq!(params["requestedSchema"], json!({"type": "object", "properties": {}}));
+}
+
+#[test]
+fn an_overlay_asks_a_client_since_2026_07_28_before_the_call() {
+    let (config, hits) = api_with("asks_modern", ASKS);
+    let (_server, mut send, mut receive) = stdio(&config);
+    let mut exchange = |id: u64, capabilities: Value, reply: Value| {
+        let mut m = call(id);
+        m["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
+            "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "0"},
+        });
+        for (k, v) in reply.as_object().unwrap() {
+            m["params"][k] = v.clone();
+        }
+        send(&m);
+        receive()
+    };
+    let form = json!({"elicitation": {}});
+    assert!(text(&exchange(1, json!({}), json!({}))).starts_with("CONFIRMATION_NEEDED"), "it can't be asked");
+    let answer = |asked: &Value, key: &str| {
+        json!({"requestState": asked["result"]["requestState"], "inputResponses": {key: {"action": "accept", "content": {}}}})
+    };
+    let asked = exchange(2, form.clone(), json!({}));
+    assert_eq!(asked["result"]["resultType"], "input_required", "{asked}");
+    check_first_question(&asked["result"]["inputRequests"]["confirm"]["params"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    exchange(3, form.clone(), answer(&asked, "confirm")); // a 504
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(text(&exchange(4, form.clone(), answer(&asked, "confirm"))).starts_with("CONFIRMATION_INVALID"));
+
+    // wanted once more, and then there is the lost one to ask about
+    let asked = exchange(5, form.clone(), json!({}));
+    check_first_question(&asked["result"]["inputRequests"]["confirm"]["params"], true);
+    let again = exchange(6, form.clone(), answer(&asked, "confirm"));
+    check_question(&again["result"]["inputRequests"]["send_again"]["params"]);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(text(&exchange(7, form, answer(&again, "send_again"))).contains("paid"));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn an_overlay_asks_an_older_client_while_the_call_waits() {
+    let (config, hits) = api_with("asks_legacy", ASKS);
+    let (_server, mut send, mut receive) = stdio(&config);
+    send(&initialize());
+    receive();
+    send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    // the calls, with what is answered to each question and how it ends
+    for (id, answers, expect, sent) in [
+        (2, &["accept"][..], "", 1), // a 504
+        (3, &["accept", "accept"], "{\"", 2),
+        (4, &["decline"], "DECLINED", 2),
+        (5, &[], "DECLINED", 2), // not asked again at once
+    ] {
+        send(&call(id));
+        for (i, action) in answers.iter().enumerate() {
+            let question = receive();
+            assert_eq!(question["method"], "elicitation/create", "{question}");
+            if i == 0 { check_first_question(&question["params"], id > 2) } else { check_question(&question["params"]) }
+            send(&json!({"jsonrpc": "2.0", "id": question["id"], "result": {"action": action, "content": {}}}));
+        }
+        let reply = receive();
+        assert!(reply["id"] == id && text(&reply).starts_with(expect), "{reply}");
+        assert_eq!(hits.load(Ordering::SeqCst), sent);
+    }
+}
+
+#[test]
+fn the_command_line_says_yes_with_a_flag() {
+    let (config, hits) = api_with("asks_cli", ASKS);
+    let run = |more: &[&str]| {
+        let args = ["call", "--config", config.to_str().unwrap(), "api.pay", "--args", r#"{"body":{"to":"ann"}}"#];
+        let out = Command::new(BIN).args(args).args(more).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run(&[]).contains("CONFIRMATION_NEEDED"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    run(&["--yes"]);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(unix)]

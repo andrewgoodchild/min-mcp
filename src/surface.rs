@@ -34,6 +34,9 @@ const MAX_NAME_LEN: usize = 64;
 /// to resolve again.
 const MAX_CACHED_SCHEMA_BYTES: usize = 64_000;
 
+/// What an agent is told of a tool with a `confirm`.
+const ASKS_FIRST: &str = "The user is asked to confirm each call before it is sent.";
+
 /// Annotations for a meta-tool that only reads min-mcp's own state. Just the
 /// hint hosts approve on: these definitions ride every model request, so each
 /// extra field is a cost paid on every turn.
@@ -46,7 +49,8 @@ mod breaker;
 mod cache;
 mod catalog;
 mod confirm;
-pub use confirm::{Ask, Question, Reply, Said, ANSWER_WITHIN};
+pub use confirm::{Ask, Question, Reply, Said, What, ANSWER_WITHIN};
+pub(crate) use confirm::{how_long, visible};
 mod dispatch;
 mod generators;
 mod ids;
@@ -123,8 +127,10 @@ pub struct Surface {
     breakers: Mutex<HashMap<String, breaker::BreakerState>>,
     /// Writes that may not be sent again yet (`lost_write_hold_s`).
     writes: Mutex<sending::Held>,
-    /// Signs what goes out with a question about one of them.
+    /// Signs what goes out with a question to the person at the client.
     state_key: confirm::StateKey,
+    /// What they said of the calls an overlay asks about (`confirm`).
+    answers: confirm::Answers,
     /// What the times in `writes` count from.
     started: Instant,
     /// Token buckets for `rate_limits` and overlay `rate_limit`.
@@ -261,6 +267,7 @@ impl Surface {
             breakers: Mutex::new(HashMap::new()),
             writes: Mutex::new(sending::Held::new()),
             state_key: confirm::StateKey::new()?,
+            answers: confirm::Answers::new(),
             started: Instant::now(),
             limits: ratelimit::Buckets::default(),
             authorizer,
@@ -537,6 +544,11 @@ impl Surface {
         self.config.lost_write_confirm
     }
 
+    /// Is the person at the client asked before each call of this tool?
+    fn asks_first(&self, tool_id: &str) -> bool {
+        self.config.overlay_for(tool_id).is_some_and(|o| o.confirm.is_some())
+    }
+
     /// Does `tools/list` declare upstream tools by name?
     pub fn is_passthrough(&self) -> bool {
         self.config.mode == Mode::Passthrough
@@ -564,6 +576,9 @@ impl Surface {
                     obj.extend(t.extra.iter().map(|(k, v)| (k.clone(), v.clone())));
                     if self.reshapes_result(id) {
                         obj.remove("outputSchema");
+                    }
+                    if self.asks_first(id) {
+                        obj.insert("description".into(), json!(format!("{}\n\n{ASKS_FIRST}", t.description)));
                     }
                 }
                 visit(def);
@@ -597,8 +612,10 @@ impl Surface {
     }
 
     /// Invoke a tool or composite by id with optional projection (`minmcp call`).
-    pub async fn cli_call(&self, caller: &Caller, tool_id: &str, arguments: Value, fields: &[String]) -> Result<Value> {
-        let mut r = self.route_call(caller, tool_id, arguments, fields, None, None).await?;
+    /// `yes`: to the question an overlay's `confirm` asks.
+    pub async fn cli_call(&self, caller: &Caller, tool_id: &str, arguments: Value, fields: &[String], yes: bool) -> Result<Value> {
+        let yes = yes.then(Ask::yes);
+        let mut r = self.route_call(caller, tool_id, arguments, fields, None, yes.as_ref()).await?;
         truncate_result_text(&mut r, AGENT_RESULT_BUDGET);
         Ok(r)
     }
@@ -623,7 +640,7 @@ impl Surface {
     /// every step a composite runs. The meta-tools themselves (`search_tools`,
     /// `get_tool_details`) answer locally and have nothing to forward it to.
     ///
-    /// `ask`, if the client can be asked about a held write. If it then has a
+    /// `ask`, if the person at the client can be asked. If it then has a
     /// question, the call wasn't sent, and the result is what to say if nobody
     /// is asked after all.
     pub async fn call_with_meta(
@@ -793,6 +810,9 @@ impl Surface {
         // choice vary (indentation is pure token overhead once over budget).
         let render = |schema: &Value, note: Option<&str>, pretty: bool| {
             let mut v = json!({"tool_id": tool_id, "description": t.description});
+            if self.asks_first(tool_id) {
+                v["confirm"] = json!(ASKS_FIRST);
+            }
             if let Some(n) = note {
                 v["schema_minified"] = json!(n);
             }

@@ -220,6 +220,9 @@ minmcp call --config myconfig.yaml stripe.GetCharges \
 Composite tools ([workflows](composites.md)) are called the same way, by their
 `id`.
 
+A tool whose overlay has a [`confirm`](overlays.md#confirm--ask-the-user-first) is only called with
+`--yes`.
+
 The **exit code is the tool's verdict**: 1 if the result is an error (the
 upstream's own, a refused call, a failed composite), 0 otherwise. The error is
 still printed on stdout, since it is the result. `--json` prints the whole MCP

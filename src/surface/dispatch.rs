@@ -170,6 +170,13 @@ impl Surface {
         // only worth serializing+hashing the request when a header actually uses it.
         let header_templates: &[(String, SecretString)] = cat.tool_headers.get(tool_id).map_or(&[], Vec::as_slice);
         let extra_headers = request_headers(header_templates, &arguments);
+        // For the person who is asked: the call before secrets go into it.
+        let confirm = overlay.and_then(|o| o.confirm.as_ref()).map(|c| {
+            let hidden: Vec<&str> = cat.user_supplied.get(tool_id).into_iter().flatten().map(|(path, _)| path.as_str()).collect();
+            let mut shown = arguments.clone();
+            crate::project::prune(&mut shown, &hidden.iter().map(|h| h.to_string()).collect::<Vec<_>>());
+            (c, shown, hidden)
+        });
         // User-supplied fields: inject the authoritative value the agent can't see
         // or fabricate (it was stripped from the schema; source is env/file/vault).
         // Runs before pre-flight so the injected value satisfies the schema; an
@@ -216,7 +223,8 @@ impl Surface {
         // `_meta` is not part of the key: it is metadata, not an argument (a
         // trace id differs on every request), and a tool whose answer depends
         // on it has no business being cached.
-        let cacheable = self.cache_allowed(tool_id, read_only);
+        // Nor is one the user is asked about: each yes is for one call.
+        let cacheable = confirm.is_none() && self.cache_allowed(tool_id, read_only);
         let cache_key = cacheable.then(|| sending::call_key(tool_id, &arguments));
         // A call is a "read" for coherence purposes if the upstream says so or
         // an overlay opted it into the cache; anything else is assumed to write.
@@ -271,7 +279,15 @@ impl Surface {
                 // far more than the upstream work it exists to bound.
                 let called = {
                     let _slot = self.upstream_slot().await;
-                    let (permit, sending) = match self.before_send(caller, &cleared, &call_args, args_mac.as_deref(), ask) {
+                    // Not for the further pages of a list: they are the same call.
+                    let yes = match &confirm {
+                        Some((c, shown, hidden)) => self
+                            .confirmed(caller, &t, c, &call_args, shown, hidden, args_mac.as_deref(), ask)
+                            .map_err(|refusal| (refusal, Reach::NotSent)),
+                        None => Ok(()),
+                    };
+                    let ready = yes.and_then(|()| self.before_send(caller, &cleared, &call_args, args_mac.as_deref(), ask));
+                    let (permit, sending) = match ready {
                         Ok(s) => s,
                         Err(refusal) => {
                             if was_probe {
@@ -283,8 +299,14 @@ impl Surface {
                     if self.log.is_some() {
                         line.fields = Some(self.call_fields(&t, args_mac.as_deref(), authz));
                     }
+                    // So that the next question about this write can say it was sent.
+                    let underway = (confirm.is_some() && read_only != Some(true))
+                        .then(|| self.answers.sending(sending::call_key(tool_id, &call_args), self.uptime_ms()));
                     let called = self.upstreams[idx].call_tool(permit, call_args, &extra_headers, meta, deadline).await;
                     self.sent(sending, &called);
+                    if let Some(u) = underway {
+                        u.over(&called);
+                    }
                     called
                 };
                 if called.is_err() {

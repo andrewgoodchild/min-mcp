@@ -150,6 +150,7 @@ development tool. What you turn on when it becomes infrastructure:
 | **Revocation** | RFC 7662 introspection, so a validly-signed token can still be refused once revoked |
 | **Policy** | An external authorizer (OPA, Cedar, a warrant verifier) asked before every call with the caller, the tool and the arguments, Envoy `ext_authz` in shape. min-mcp is the gate, not the policy engine |
 | **Lost writes** | A write whose outcome is unknown isn't sent again while it is held (`lost_write_hold_s`), unless the user says so (`lost_write_confirm`) |
+| **Asking first** | An overlay's `confirm` asks the user before each call of a tool, whatever is behind it |
 | **Wire** | TLS on the listener, and mutual TLS — which is what makes trusting a gateway's identity headers sound rather than assumed |
 | **Bounds** | Request body, in-flight requests, concurrent upstream calls, connection deadlines, per-caller rate limits |
 | **Tool integrity** | Tool definitions checked for poisoning at startup; `strict` refuses to serve a flagged tool |
