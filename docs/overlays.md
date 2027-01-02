@@ -97,6 +97,35 @@ call fails with a clear `missing_user_supplied_value` error, never a fabricated
 success. This is the model-independent counterpart to a `description` that merely
 *asks* the agent not to guess (which only capable models heed).
 
+**`ask:` — have the user fill it in.** When only the person at the client knows the value, min-mcp
+asks them for it, call by call:
+
+```yaml
+overlays:
+  - tool: shop.PostRefunds
+    fields:
+      body.reason: { user_supplied: "ask:Why are you refunding this?" }
+```
+
+- **The agent can't fill it in.** The field isn't in what it sees, it is told that the user will be
+  asked, and a value it sends anyway is dropped.
+- **The form follows the schema**: text, a number, yes or no, or one of a list, with the limits it
+  has. `enum`, `type` and `required` beside `user_supplied` go before the schema's own. For anything
+  else, such as an object or a file, min-mcp doesn't start.
+- **Answers are checked** before they are sent. One that doesn't fit gets `ANSWER_INVALID`, and
+  nothing is sent. A field that isn't required may be left empty, and is then left out.
+- **Not for passwords, keys or card numbers.** MCP forbids asking for those in a form. min-mcp doesn't
+  start if the name of the field or the question looks like one, or its format is `password`. That
+  is a guess by name: it can't recognise every secret.
+- **Otherwise it works like [`confirm`](#confirm--ask-the-user-first)**: no answer, or a client that
+  can't ask, and nothing is sent; it can't be a step of a composite. With `confirm` on the same tool
+  there is one form for both. Without it, the form shows all other arguments.
+- `minmcp call --yes` takes the value from `--args`.
+- For `lost_write_hold_s` it is the same write if the agent sent the same, whatever the user filled in.
+
+The answer goes to the upstream, and isn't in the audit log. It is no secret from the agent if the
+upstream repeats it in its result.
+
 > **Limit:** `fields` patches *existing* fields. If an upstream documents its
 > request body only in prose (an empty `body` schema), there is no field to mark
 > required — that needs field *addition*, which overlays don't do yet.

@@ -65,7 +65,7 @@ impl Surface {
                         "description": o.description.is_some(),
                         "fields": o.fields.keys().collect::<Vec<_>>(),
                         "error_hints": o.error_hints.len(),
-                        "confirm": o.confirm.is_some(),
+                        "confirm": o.asks(),
                         "authored_sha": o.authored_sha,
                         "status": status,          // ok | changed | broken
                         "reasons": reasons,        // why it's changed/broken
@@ -122,16 +122,13 @@ impl Surface {
             let live = cat.origin_sha.get(o.tool.as_str()).cloned().unwrap_or_default();
             let (status, reasons) = binding_status(o, resolved.as_ref(), &live);
             if status == "broken" {
-                // `confirm` makes a binding strong so that no tool gets past it
+                // asking the user makes a binding strong so that no tool gets past it
                 // under a new name. An upstream that isn't there has no tools.
                 let absent = self.config.upstreams.iter().any(|u| {
                     let ours = |id: &str| id.strip_prefix(u.name.as_str()).is_some_and(|rest| rest.starts_with('.'));
                     ours(&o.tool) && !cat.tools.iter().any(|t| ours(t.id()))
                 });
-                let strength = match o.confirm.is_some() && o.binding.is_none() && absent {
-                    true => crate::config::Overlay { confirm: None, ..o.clone() }.strength(policy),
-                    false => o.strength(policy),
-                };
+                let strength = if o.binding.is_none() && absent { policy.strength() } else { o.strength(policy) };
                 out.push((o.tool.clone(), reasons, strength));
             }
         }
@@ -375,7 +372,7 @@ impl Surface {
         };
 
         let rl = &cfg.rate_limits;
-        let asks_first: Vec<&str> = cfg.overlays.iter().filter(|o| o.confirm.is_some()).map(|o| o.tool.as_str()).collect();
+        let asks_first: Vec<&str> = cfg.overlays.iter().filter(|o| o.asks()).map(|o| o.tool.as_str()).collect();
         let overlay_limits = cfg.overlays.iter().filter(|o| o.rate_limit.is_some()).count();
         let audit_log = match &self.log {
             None => "off",

@@ -252,6 +252,66 @@ fn an_overlay_asks_an_older_client_while_the_call_waits() {
     }
 }
 
+/// The user fills in who is paid.
+const FILLS_IN: &str = "overlays:\n  - tool: api.pay\n    confirm: {message: \"Pay it?\"}\n    fields:\n      \
+                        body.to: {user_supplied: \"ask:Who gets it?\", required: true, enum: [ann, bob]}\n";
+
+fn check_form(params: &Value) {
+    assert_eq!(params["message"], "Pay it? (api.pay)");
+    let to = json!({"type": "string", "title": "Who gets it?", "enum": ["ann", "bob"]});
+    assert_eq!(params["requestedSchema"], json!({"type": "object", "properties": {"body.to": to}, "required": ["body.to"]}));
+}
+
+#[test]
+fn a_client_since_2026_07_28_gets_one_form_with_the_question() {
+    let (config, hits) = api_with("fills_modern", FILLS_IN);
+    let (_server, mut send, mut receive) = stdio(&config);
+    let mut exchange = |id: u64, reply: Value| {
+        let mut m = call(id);
+        m["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {}},
+            "io.modelcontextprotocol/clientInfo": {"name": "e2e", "version": "0"},
+        });
+        for (k, v) in reply.as_object().unwrap() {
+            m["params"][k] = v.clone();
+        }
+        send(&m);
+        receive()
+    };
+    let asked = exchange(1, json!({}));
+    check_form(&asked["result"]["inputRequests"]["confirm"]["params"]);
+    let answer = |to: &str| {
+        let filled_in = json!({"confirm": {"action": "accept", "content": {"body.to": to}}});
+        json!({"requestState": asked["result"]["requestState"], "inputResponses": filled_in})
+    };
+    assert!(text(&exchange(2, answer("eve"))).starts_with("ANSWER_INVALID"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    exchange(3, answer("bob"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_older_client_fills_in_the_form_while_the_call_waits() {
+    let (config, hits) = api_with("fills_legacy", FILLS_IN);
+    let (_server, mut send, mut receive) = stdio(&config);
+    send(&initialize());
+    receive();
+    send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    for (id, result, expect, sent) in [
+        (2, json!({"action": "accept", "content": {}}), "ANSWER_INVALID", 0),
+        (3, json!({"action": "accept", "content": {"body.to": "bob"}}), "", 1),
+    ] {
+        send(&call(id));
+        let question = receive();
+        check_form(&question["params"]);
+        send(&json!({"jsonrpc": "2.0", "id": question["id"], "result": result}));
+        let reply = receive();
+        assert!(reply["id"] == id && text(&reply).starts_with(expect), "{reply}");
+        assert_eq!(hits.load(Ordering::SeqCst), sent);
+    }
+}
+
 #[test]
 fn the_command_line_says_yes_with_a_flag() {
     let (config, hits) = api_with("asks_cli", ASKS);

@@ -278,7 +278,10 @@ impl MinMcpServer {
             let r = self.surface.call_with_meta(caller, &name, args, meta.as_ref(), Some(ask)).await;
             r.map(|r| value_to_call_result(&r)).map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))
         };
-        let mut reply = request.request_state.map(|state| Reply { state, said: said(request.input_responses.as_ref()) });
+        let mut reply = request.request_state.map(|state| {
+            let (said, content) = said(request.input_responses.as_ref());
+            Reply { state, said, content }
+        });
         let able = (self.surface.confirms_lost_writes() || self.surface.confirms_calls()) && can_be_asked(&context);
         let mut args = args;
         let mut asked = 0;
@@ -290,17 +293,20 @@ impl MinMcpServer {
             let (Some(question), Some(same)) = (ask.into_question(), again) else { return Ok(result.into()) };
             args = same;
             asked += 1;
-            let (key, message) = match question.what {
+            let no_fields = json!({"type": "object", "properties": {}}); // yes or no
+            let (key, message, form) = match question.what {
                 // three-tool mode wraps the tool's own arguments
                 What::Again { tool_id, sent_s_ago } => {
-                    (SEND_AGAIN, message(&tool_id, sent_s_ago, if self.surface.is_passthrough() { &args } else { &args["arguments"] }))
+                    let args = if self.surface.is_passthrough() { &args } else { &args["arguments"] };
+                    (SEND_AGAIN, message(&tool_id, sent_s_ago, args), no_fields)
                 }
-                What::Call(text) => (CONFIRM, text),
+                What::Call { text, form } => (CONFIRM, text, form),
             };
             let params = ElicitRequestParams::FormElicitationParams {
                 meta: None,
                 message,
-                requested_schema: ElicitationSchema::new(Default::default()), // no fields: yes or no
+                requested_schema: serde_json::from_value::<ElicitationSchema>(form)
+                    .map_err(|e| ErrorData::internal_error(format!("a form that can't be asked: {e}"), None))?,
             };
             // From 2026-07-28 the question is the result, and the client calls again
             // with the answer. Before, the server asks while the call waits.
@@ -308,16 +314,16 @@ impl MinMcpServer {
                 let ask = InputRequest::Elicitation(ElicitRequest::new(params));
                 return Ok(InputRequiredResult::new(Some(InputRequests::from([(key.into(), ask)])), Some(question.state)).into());
             }
-            let said = match context.peer.create_elicitation_with_timeout(params, Some(ANSWER_WITHIN)).await {
-                Ok(r) if r.action == ElicitationAction::Accept => Said::Yes,
-                Ok(r) if r.action == ElicitationAction::Decline => Said::No,
-                Ok(_) => Said::Closed,
+            let (said, content) = match context.peer.create_elicitation_with_timeout(params, Some(ANSWER_WITHIN)).await {
+                Ok(r) if r.action == ElicitationAction::Accept => (Said::Yes, r.content.unwrap_or_default()),
+                Ok(r) if r.action == ElicitationAction::Decline => (Said::No, Value::Null),
+                Ok(_) => (Said::Closed, Value::Null),
                 Err(e) => {
                     crate::log_warn!("asking the user failed, so nothing was sent: {e}");
                     return Ok(result.into());
                 }
             };
-            reply = Some(Reply { state: question.state, said });
+            reply = Some(Reply { state: question.state, said, content });
         }
     }
 }
@@ -357,14 +363,16 @@ fn can_be_asked(context: &RequestContext<RoleServer>) -> bool {
     context.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.form.is_some() || e.url.is_none())
 }
 
-fn said(answers: Option<&InputResponses>) -> Said {
+/// What was said, and filled in with it.
+fn said(answers: Option<&InputResponses>) -> (Said, Value) {
     let answer = answers.and_then(|a| a.get(CONFIRM).or_else(|| a.get(SEND_AGAIN)));
-    match answer.and_then(|a| a["action"].as_str()) {
+    let said = match answer.and_then(|a| a["action"].as_str()) {
         Some("accept") => Said::Yes,
         Some("decline") => Said::No,
         Some("cancel") => Said::Closed,
         _ => Said::Nothing,
-    }
+    };
+    (said, answer.map(|a| a["content"].clone()).unwrap_or_default())
 }
 
 /// The question about a held write. The agent chose the arguments, so they are
@@ -1146,6 +1154,20 @@ mod tests {
         assert_eq!(wire["annotations"]["readOnlyHint"], json!(true));
         assert_eq!(wire["outputSchema"]["type"], "object");
         assert_eq!(wire["_meta"]["vendor/key"], json!(1));
+    }
+
+    /// The SDK's types mustn't drop or change what a form asks for.
+    #[test]
+    fn a_form_reaches_the_client_as_it_was_made() {
+        let form = json!({"type": "object", "required": ["a"], "properties": {
+            "a": {"type": "integer", "title": "t", "minimum": 1, "maximum": 5},
+            "b": {"type": "number", "title": "t", "minimum": 0.5, "maximum": 2.5},
+            "c": {"type": "string", "title": "t", "minLength": 1, "maxLength": 9, "format": "date-time"},
+            "d": {"type": "string", "title": "t", "enum": ["x", "y"]},
+            "e": {"type": "boolean", "title": "t"},
+        }});
+        let typed: ElicitationSchema = serde_json::from_value(form.clone()).expect("a form");
+        assert_eq!(serde_json::to_value(typed).unwrap(), form);
     }
 
     #[test]
