@@ -37,8 +37,8 @@ you; the others aren't.
 502. It may have gone through, and the natural next step is to try again: a second
 payment, a second ticket. Telling the model to check first helps until it doesn't.
 min-mcp can hold the repeat back instead, for any upstream, whether or not it supports
-idempotency keys. The hold is off by default, is in memory, and covers the same tool with
-the same arguments. → [Calls that may have happened](docs/transports-and-auth.md#calls-that-may-have-happened)
+idempotency keys. The hold is off by default and covers the same tool with the same
+arguments. Given a file, it lasts through a crash and a restart. → [Calls that may have happened](docs/transports-and-auth.md#calls-that-may-have-happened)
 
 **2. The tools you depend on are broken, and you can't edit them.** The ecosystem
 is rough — around [half of registry servers are effectively dead](https://rapidclaw.dev/blog/mcp-servers-dead-what-it-means-2026),

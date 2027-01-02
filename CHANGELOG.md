@@ -13,6 +13,10 @@ All notable changes to min-mcp. Format loosely follows
   elicitation, from before and after 2026-07-28. If the client can't ask, the call isn't sent.
   If the same write was sent in the last day, the question says so. `minmcp call --yes` says yes on
   the command line.
+- **`sent_writes_file`** keeps the writes that `lost_write_hold_s` and `confirm` go by in a file, so
+  that a restart doesn't forget them and several copies of min-mcp on one machine share them. An
+  agent that crashes in the middle of a payment and starts again can't make it a second time
+  unnoticed. Off by default.
 
 ### Changed
 

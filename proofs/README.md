@@ -113,7 +113,8 @@ Not proved:
   `surface/sending.rs` and `backend.rs`, and tested. An answer below 500 settles a write. So does
   an MCP server's answer, error or not.
 - **Anything past this process.** The held writes are in memory: a restart forgets them, and two
-  copies of min-mcp don't know of each other's. Nor can it know of a repeat that a client, a
+  copies of min-mcp don't know of each other's. With `sent_writes_file` they do, and the same code
+  decides, but that the file tells it of every write is up to `surface/writes.rs`, and tested. Nor can it know of a repeat that a client, a
   gateway or the upstream makes itself. An HTTP MCP server that answers 404 to say it has forgotten the
   session gets the call once more, as MCP asks: it didn't take the first.
 

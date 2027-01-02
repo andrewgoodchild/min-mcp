@@ -303,3 +303,50 @@ fn an_older_client_is_asked_over_http_too() {
     assert!(text(&reply).contains("paid"), "{reply}");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn a_write_cut_off_by_a_crash_is_known_after_the_restart() {
+    // a bank that takes the payment and never answers
+    let bank = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (got, payments) = std::sync::mpsc::channel();
+    let port = bank.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in bank.incoming() {
+            let _ = got.send(stream); // kept open
+        }
+    });
+    let (config, _) = api_with("crash", ASKS);
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let url = yaml.split("base_url: ").nth(1).unwrap().split('}').next().unwrap();
+    let yaml = yaml.replace(url, &format!("\"http://127.0.0.1:{port}\""));
+    // the file is found next to the config, whatever directory it starts in
+    std::fs::write(&config, format!("sent_writes_file: sent.json\n{yaml}")).unwrap();
+
+    let (mut server, mut send, mut receive) = stdio(&config);
+    let start = |send: &mut dyn FnMut(&Value), receive: &mut dyn FnMut() -> Value| {
+        send(&initialize());
+        receive();
+        send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        send(&call(2));
+        receive()
+    };
+    let yes = |question: &Value| json!({"jsonrpc": "2.0", "id": question["id"], "result": {"action": "accept", "content": {}}});
+    let question = start(&mut send, &mut receive);
+    check_first_question(&question["params"], false);
+    send(&yes(&question));
+    let _payment = payments.recv_timeout(std::time::Duration::from_secs(10)).expect("the bank got it");
+    server.0.kill().unwrap();
+    server.0.wait().unwrap();
+    assert!(config.with_file_name("sent.json").exists());
+
+    let (_server, mut send, mut receive) = stdio(&config);
+    let question = start(&mut send, &mut receive);
+    check_first_question(&question["params"], true);
+    send(&yes(&question));
+    let again = receive();
+    check_question(&again["params"]);
+    send(&json!({"jsonrpc": "2.0", "id": again["id"], "result": {"action": "decline"}}));
+    let reply = receive();
+    assert!(text(&reply).starts_with("WRITE_NOT_REPEATED"), "{reply}");
+    assert!(payments.try_recv().is_err(), "paid once");
+}

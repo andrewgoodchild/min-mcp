@@ -25,6 +25,7 @@ what you turn on when it becomes infrastructure.
 | Are the tools themselves honest? | `poisoning_policy` — definitions checked at startup |
 | Can I trust the record afterwards? | `log_hmac_key` + `minmcp audit-verify` |
 | Can a timeout make an agent pay twice? | `lost_write_hold_s` — the same write isn't sent again while its outcome is unknown, unless with `lost_write_confirm` the user says so |
+| Can a crash? | `sent_writes_file` — those writes are still known after a restart, and to other copies of min-mcp on the machine |
 | Can an agent act without asking? | Not with a tool whose overlay has a [`confirm`](overlays.md#confirm--ask-the-user-first), as far as the client really asks its user |
 | Can a tool call go out unlogged? | Not with `log_before_send` |
 | Are the dependencies clean? | `cargo audit` in CI, weekly and on every push |
