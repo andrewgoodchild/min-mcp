@@ -1,6 +1,6 @@
 //! Asking the person at the client before a call is sent: whether to send a
 //! held write once more (`lost_write_confirm`), or to make the call at all (an
-//! overlay's `confirm`).
+//! overlay's `confirm`), and with what answers (its `ask:` fields).
 //!
 //! The question goes out with a state that says what it is about, and comes
 //! back with the answer. The state is signed, for the client could change it:
@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 use super::sending::{call_key, CallKey};
 use super::*;
+use super::form::{self, Field, Given};
 use crate::config::Confirm;
 
 /// How long a question can be answered.
@@ -45,6 +46,8 @@ pub struct Ask {
 pub struct Reply {
     pub state: String,
     pub said: Said,
+    /// What was filled in, by field.
+    pub content: Value,
 }
 
 /// What a question is about, and the first byte of what is signed for it.
@@ -82,8 +85,22 @@ pub struct Question {
 pub enum What {
     /// Send this write again? It was sent `sent_s_ago`, and may have happened.
     Again { tool_id: String, sent_s_ago: u64 },
-    /// Make this call? The whole question.
-    Call(String),
+    /// Make this call? The whole question, and the schema of what is to be
+    /// filled in with it.
+    Call { text: String, form: Value },
+}
+
+/// What the person is asked about a call, and told of it.
+pub(super) struct Asking<'a> {
+    pub(super) confirm: Option<&'a Confirm>,
+    /// What they fill in.
+    pub(super) fields: &'a [Field],
+    /// The arguments with these fields, if they came with the call.
+    pub(super) typed: &'a Value,
+    /// The arguments that go out, without the fields above and the `hidden`
+    /// ones, whose values the person isn't told.
+    pub(super) shown: Value,
+    pub(super) hidden: Vec<&'a str>,
 }
 
 impl Ask {
@@ -163,6 +180,9 @@ struct Kept {
     used: HashMap<u64, u64>,
     /// The calls somebody said no to.
     no: HashMap<(String, CallKey), u64>,
+    /// What was filled in for a call, for when the next question is whether to
+    /// send it again.
+    given: HashMap<(String, CallKey), (Given, u64)>,
 }
 
 impl Answers {
@@ -186,6 +206,21 @@ impl Answers {
         }
     }
 
+    fn keep(&self, caller: &Caller, key: CallKey, given: &Given, now: u64) {
+        let kept = &mut lock(&self.kept).given;
+        kept.retain(|_, (_, until)| now < *until);
+        if kept.len() < ANSWERS_MAX {
+            // the next question comes at once, and has as long to be answered
+            let until = now.saturating_add(ANSWER_WITHIN.as_millis() as u64 + 60_000);
+            kept.insert((caller.rate_key().to_string(), key), (given.clone(), until));
+        }
+    }
+
+    fn given(&self, caller: &Caller, key: CallKey, now: u64) -> Option<Given> {
+        let kept = lock(&self.kept);
+        kept.given.get(&(caller.rate_key().to_string(), key)).filter(|(_, until)| now < *until).map(|(g, _)| g.clone())
+    }
+
     fn refused(&self, caller: &Caller, key: CallKey, now: u64) -> bool {
         lock(&self.kept).no.get(&(caller.rate_key().to_string(), key)).is_some_and(|until| now < *until)
     }
@@ -194,26 +229,23 @@ impl Answers {
 impl Surface {
     /// Is there any tool the person at the client is asked about?
     pub fn confirms_calls(&self) -> bool {
-        self.config.overlays.iter().any(|o| o.confirm.is_some())
+        self.config.overlays.iter().any(|o| o.asks())
     }
 
-    /// Does this call have the yes that its overlay's `confirm` asks for? `Err`
-    /// is the result to return instead of sending it, with the question left
-    /// in `ask` if there is one. A yes is used up here, so this comes last
-    /// before the call goes out. `args` are what goes out; `shown` is the same
-    /// without the `hidden` fields, whose values the person isn't told.
-    #[allow(clippy::too_many_arguments)] // internal call-path plumbing, one caller
+    /// Does this call have the yes that its overlay asks for? `Ok` is what was
+    /// filled in with it. `Err` is the result to return instead of sending it,
+    /// with the question left in `ask` if there is one. A yes is used up here,
+    /// so this comes last before the call goes out. `args` are what goes out,
+    /// but for what is filled in.
     pub(super) fn confirmed(
         &self,
         caller: &Caller,
         t: &ToolDef,
-        confirm: &Confirm,
+        asking: &Asking,
         args: &Value,
-        shown: &Value,
-        hidden: &[&str],
         args_mac: Option<&str>,
         ask: Option<&Ask>,
-    ) -> Result<(), Value> {
+    ) -> Result<Given, Value> {
         let tool_id = t.id();
         let log = |answer: &str| {
             let mut fields = json!({"tool_id": tool_id, "answer": answer});
@@ -223,10 +255,20 @@ impl Surface {
             self.log_event(caller, "confirm", fields);
         };
         let refuse = |text: String| Err(text_result(text, true));
+        let fields = asking.fields;
+        let needs = if fields.is_empty() { "the user has said yes" } else { "the user has filled in what it needs" };
         if ask.is_some_and(|a| a.said_yes) {
-            log("yes");
-            return Ok(());
+            let given = form::read(fields, |path| get_path(asking.typed, path));
+            log(if given.is_ok() { "yes" } else { "unfit" });
+            return given.or_else(|e| refuse(format!("ANSWER_INVALID: {tool_id} needs more from you: {e}. Nothing was sent. Put it in the arguments.")));
         }
+        let stale = || {
+            log("invalid");
+            refuse(format!(
+                "CONFIRMATION_INVALID: the answer that came with this call to {tool_id} is too old, was used \
+                 before, or isn't about this call. Nothing was sent. Make the call again without it."
+            ))
+        };
         let key = call_key(tool_id, args);
         let now = self.uptime_ms();
         if let Some(reply) = ask.and_then(|a| a.reply.as_ref()) {
@@ -238,25 +280,39 @@ impl Surface {
                 (About::HeldWrite, Some(_), Said::Yes | Said::No | Said::Closed)
                     if self.config.lost_write_hold_s > 0 && t.read_only != Some(true) =>
                 {
-                    return Ok(());
+                    let nothing = fields.is_empty() || reply.said != Said::Yes;
+                    let given = if nothing { Some(Given::new()) } else { self.answers.given(caller, key, now) };
+                    if let Some(given) = given {
+                        return Ok(given);
+                    }
                 }
                 (About::HeldWrite, ..) | (About::Call, Some(_), Said::Nothing) => {}
-                (About::Call, Some(n), Said::Yes) if self.answers.use_up(n, now) => {
+                (About::Call, Some(n), Said::Yes) => {
+                    let given = match form::read(fields, |path| reply.content.get(path)) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            log("unfit");
+                            return refuse(format!(
+                                "ANSWER_INVALID: what the user filled in for {tool_id} can't be sent: {e}. Nothing was sent. \
+                                 Make the call again, and they are asked again."
+                            ));
+                        }
+                    };
+                    if !self.answers.use_up(n, now) {
+                        return stale();
+                    }
+                    if !fields.is_empty() && self.config.lost_write_confirm {
+                        self.answers.keep(caller, key, &given, now);
+                    }
                     log("yes");
-                    return Ok(());
+                    return Ok(given);
                 }
                 (About::Call, Some(_), Said::No | Said::Closed) => {
                     log(if reply.said == Said::No { "no" } else { "closed" });
                     self.answers.refuse(caller, key, now);
                     return refuse(declined(tool_id));
                 }
-                (About::Call, _, _) => {
-                    log("invalid");
-                    return refuse(format!(
-                        "CONFIRMATION_INVALID: the answer that came with this call to {tool_id} is too old, was used \
-                         before, or isn't about this call. Nothing was sent. Make the call again without it."
-                    ));
-                }
+                (About::Call, None, _) => return stale(),
             }
         }
         if self.answers.refused(caller, key, now) {
@@ -266,7 +322,7 @@ impl Surface {
         let Some(ask) = ask.filter(|a| a.able) else {
             log("cannot_ask");
             return refuse(format!(
-                "CONFIRMATION_NEEDED: {tool_id} is only called once the user has said yes, and this client can't ask \
+                "CONFIRMATION_NEEDED: {tool_id} is only called once {needs}, and this client can't ask \
                  them. Nothing was sent. Don't try again; tell the user they have to do this another way."
             ));
         };
@@ -275,12 +331,14 @@ impl Surface {
             _ => lock(&self.writes).sent_before(&key).map_err(|e| self.writes_unavailable(caller, tool_id, &e))?,
         };
         log("asked");
+        let plain = Confirm { message: "Your answer is needed for this call.".into(), show: Vec::new() };
+        let text = question(asking.confirm.unwrap_or(&plain), tool_id, before.as_deref(), &asking.shown, &asking.hidden);
         ask.ask(Question {
-            what: What::Call(question(confirm, tool_id, before.as_deref(), shown, hidden)),
+            what: What::Call { text, form: form::form(fields) },
             state: self.state_key.state(About::Call, caller, &key, self.answers.next.fetch_add(1, Ordering::Relaxed), now),
         });
         refuse(format!(
-            "CONFIRMATION_NEEDED: {tool_id} is only called once the user has said yes. They were asked, and no answer \
+            "CONFIRMATION_NEEDED: {tool_id} is only called once {needs}. They were asked, and no answer \
              came. Nothing was sent. Ask the user what they want before you try again."
         ))
     }
@@ -379,7 +437,7 @@ mod tests {
         let k = StateKey::new().unwrap();
         let who = |s: &str| Caller::new(vec![], Some(s.into()));
         let number = |k: &StateKey, who: &Caller, key: &CallKey, state: &str, now: u64| {
-            k.number(who, key, &Reply { state: state.into(), said: Said::Yes }, now)
+            k.number(who, key, &Reply { state: state.into(), said: Said::Yes, content: Value::Null }, now)
         };
         let (ann, key) = (who("ann"), [7; 32]);
         for about in [About::HeldWrite, About::Call] {

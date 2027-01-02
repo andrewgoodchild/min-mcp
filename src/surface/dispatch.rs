@@ -169,14 +169,26 @@ impl Surface {
         // (identical args → identical key, so an agent retry is de-duplicated); it's
         // only worth serializing+hashing the request when a header actually uses it.
         let header_templates: &[(String, SecretString)] = cat.tool_headers.get(tool_id).map_or(&[], Vec::as_slice);
-        let extra_headers = request_headers(header_templates, &arguments);
+        // What the user fills in is not for the agent to say. Somebody who runs
+        // `minmcp call --yes` is the user.
+        let asked = cat.asked.get(tool_id).map_or(&[][..], Vec::as_slice);
+        let typed = if asked.is_empty() { Value::Null } else { arguments.clone() };
+        for f in asked {
+            form::take_out(&mut arguments, &f.path);
+        }
+        let mut extra_headers = request_headers(header_templates, &arguments);
         // For the person who is asked: the call before secrets go into it.
-        let confirm = overlay.and_then(|o| o.confirm.as_ref()).map(|c| {
+        let confirm = overlay.filter(|o| o.asks()).map(|o| {
             let hidden: Vec<&str> = cat.user_supplied.get(tool_id).into_iter().flatten().map(|(path, _)| path.as_str()).collect();
             let mut shown = arguments.clone();
             crate::project::prune(&mut shown, &hidden.iter().map(|h| h.to_string()).collect::<Vec<_>>());
-            (c, shown, hidden)
+            confirm::Asking { confirm: o.confirm.as_ref(), fields: asked, typed: &typed, shown, hidden }
         });
+        // The agent can't know that there has to be a `body` for the answer to go in.
+        for f in asked.iter().filter(|f| f.is_required()) {
+            crate::project::set(&mut arguments, &f.path, Value::Null);
+            crate::project::prune(&mut arguments, std::slice::from_ref(&f.path));
+        }
         // User-supplied fields: inject the authoritative value the agent can't see
         // or fabricate (it was stripped from the schema; source is env/file/vault).
         // Runs before pre-flight so the injected value satisfies the schema; an
@@ -270,7 +282,7 @@ impl Surface {
                 // The deadline is applied INSIDE each backend so a stdio write
                 // is never cancelled mid-frame. Clone the arguments only when
                 // pagination will reuse them.
-                let call_args = match paginate {
+                let mut call_args = match paginate {
                     Some(_) => arguments.clone(),
                     None => std::mem::take(&mut arguments),
                 };
@@ -281,13 +293,17 @@ impl Surface {
                     let _slot = self.upstream_slot().await;
                     // Not for the further pages of a list: they are the same call.
                     let yes = match &confirm {
-                        Some((c, shown, hidden)) => self
-                            .confirmed(caller, &t, c, &call_args, shown, hidden, args_mac.as_deref(), ask)
+                        Some(asking) => self
+                            .confirmed(caller, &t, asking, &call_args, args_mac.as_deref(), ask)
                             .map_err(|refusal| (refusal, Reach::NotSent)),
-                        None => Ok(()),
+                        None => Ok(Vec::new()),
                     };
-                    let ready = yes.and_then(|()| self.before_send(caller, &cleared, &call_args, args_mac.as_deref(), ask));
-                    let (permit, sending) = match ready {
+                    // Which write it is goes by what the agent sent: the same
+                    // call with another answer may well be the same payment.
+                    let ready = yes.and_then(|given| {
+                        self.before_send(caller, &cleared, &call_args, args_mac.as_deref(), ask).map(|(p, s)| (p, s, given))
+                    });
+                    let (permit, sending, given) = match ready {
                         Ok(s) => s,
                         Err(refusal) => {
                             if was_probe {
@@ -296,6 +312,18 @@ impl Surface {
                             return Ok(refusal);
                         }
                     };
+                    for (path, v) in &given {
+                        crate::project::set(&mut call_args, path, v.clone());
+                        if paginate.is_some() {
+                            crate::project::set(&mut arguments, path, v.clone());
+                        }
+                    }
+                    if let Some(asking) = confirm.as_ref().filter(|_| !given.is_empty()) {
+                        // a `{{hash}}` is of the whole request, the answers included
+                        let mut whole = asking.shown.clone();
+                        given.iter().for_each(|(path, v)| crate::project::set(&mut whole, path, v.clone()));
+                        extra_headers = request_headers(header_templates, &whole);
+                    }
                     if self.log.is_some() {
                         line.fields = Some(self.call_fields(&t, args_mac.as_deref(), authz));
                     }

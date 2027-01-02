@@ -21,6 +21,7 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         patched_schemas: std::collections::HashMap::new(),
         tool_headers: std::collections::HashMap::new(),
         user_supplied: std::collections::HashMap::new(),
+        asked: std::collections::HashMap::new(),
         resolved_cache: RwLock::new(std::collections::HashMap::new()),
         listings: vec![],
     };
@@ -2488,7 +2489,7 @@ async fn pay_asking(s: &Surface, who: &Caller, amount: u64, reply: Option<(&str,
 }
 
 async fn call_asking(s: &Surface, who: &Caller, tool: &str, args: Value, reply: Option<(&str, Said)>) -> (String, Option<Question>) {
-    let ask = Ask::new(true, reply.map(|(state, said)| Reply { state: state.into(), said }));
+    let ask = Ask::new(true, reply.map(|(state, said)| Reply { state: state.into(), said, content: Value::Null }));
     let args = json!({"tool_id": tool, "arguments": args});
     let r = s.call_with_meta(who, "call_tool", args, None, Some(&ask)).await.unwrap();
     (result_text(&r).to_string(), ask.into_question())
@@ -2623,7 +2624,7 @@ const CONFIRM: &str = "overlays:\n  - tool: api.pay\n    confirm: {message: \"Pa
 
 fn text_of(q: &Question) -> &str {
     match &q.what {
-        What::Call(text) => text,
+        What::Call { text, .. } => text,
         What::Again { .. } => "again?",
     }
 }
@@ -2843,6 +2844,132 @@ async fn an_agent_is_told_which_tools_ask_first() {
     let tools = s.list_tools(&anon());
     let told: Vec<_> = tools["tools"].as_array().unwrap().iter().map(|t| t["description"].as_str().unwrap().contains(ASKS_FIRST)).collect();
     assert_eq!(told.iter().filter(|t| **t).count(), 1, "{tools}");
+}
+
+/// `api.pay`, whose amount the user fills in.
+const ASKS: &str = "overlays:\n  - tool: api.pay\n    fields: {body.amount: {user_supplied: \"ask:How much?\", required: true}}\n";
+
+/// A yes, with this as the amount.
+async fn pay_filled_in(s: &Surface, args: Value, state: &str, amount: Value) -> (String, Option<Question>) {
+    let ask = Ask::new(true, Some(Reply { state: state.into(), said: Said::Yes, content: json!({"body.amount": amount}) }));
+    let args = json!({"tool_id": "api.pay", "arguments": args});
+    let r = s.call_with_meta(&anon(), "call_tool", args, None, Some(&ask)).await.unwrap();
+    (result_text(&r).to_string(), ask.into_question())
+}
+
+fn form_of(q: &Question) -> &Value {
+    match &q.what {
+        What::Call { form, .. } => form,
+        What::Again { .. } => panic!("another question"),
+    }
+}
+
+#[tokio::test]
+async fn what_the_user_fills_in_is_sent_and_nothing_the_agent_says_in_its_place() {
+    use crate::testserver::Reply as Answer;
+    let log = std::env::temp_dir().join(format!("minmcp_fills_{}.ndjson", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let top = format!("log_file: {log:?}\n{ASKS}    headers: {{Idempotency-Key: \"{{{{hash}}}}\"}}\n");
+    let (srv, s) = pay_surface("fills", |_, _| Answer::json("{}"), &top).await;
+    let details = s.details_text(&anon(), "api.pay");
+    assert!(details.contains("They fill in body.amount then, so leave that out") && !details.contains("integer"), "{details}");
+    // whether the agent leaves it out, or makes it up
+    for (n, args) in [json!({}), json!({"body": {"amount": 999}})].into_iter().enumerate() {
+        let (text, q) = call_asking(&s, &anon(), "api.pay", args.clone(), None).await;
+        let q = q.expect("a question");
+        assert!(text.starts_with("CONFIRMATION_NEEDED") && text.contains("filled in"), "{text}");
+        assert_eq!(*form_of(&q), json!({"type": "object", "required": ["body.amount"], "properties": {"body.amount": {"type": "integer", "title": "How much?"}}}));
+        assert!(text_of(&q).starts_with("Your answer is needed for this call. (api.pay)") && !text_of(&q).contains("body"), "{}", text_of(&q));
+        // an answer that doesn't fit sends nothing, and may be put right
+        for bad in [json!("lots"), json!(""), Value::Null] {
+            let (text, _) = pay_filled_in(&s, args.clone(), &q.state, bad).await;
+            assert!(text.starts_with("ANSWER_INVALID: ") && text.contains("body.amount") && !text.contains("lots"), "{text}");
+        }
+        assert_eq!(srv.hits(), n);
+        let (text, _) = pay_filled_in(&s, args.clone(), &q.state, json!(5 + n)).await;
+        assert!(text.contains("\"status\":200"), "{text}");
+        assert_eq!(serde_json::from_str::<Value>(&srv.seen()[n].body).unwrap(), json!({"amount": 5 + n}));
+        let (text, _) = pay_filled_in(&s, args, &q.state, json!(7)).await;
+        assert!(text.starts_with("CONFIRMATION_INVALID") && srv.hits() == n + 1, "one yes, one call: {text}");
+    }
+    let key = |n: usize| srv.seen()[n].headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key")).unwrap().1.clone();
+    assert_ne!(key(0), key(1), "another answer is another request to the API");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    assert!(logged.contains("\"unfit\"") && !logged.contains("amount") && !logged.contains("How much"), "{logged}");
+}
+
+#[tokio::test]
+async fn with_no_answer_a_call_that_needs_one_is_not_sent() {
+    use crate::testserver::Reply as Answer;
+    let (srv, s) = pay_surface("fillsno", |_, _| Answer::json("{}"), ASKS).await;
+    let args = json!({"body": {"amount": 5}});
+    assert!(pay(&s, 5).await.starts_with("CONFIRMATION_NEEDED"), "nobody can be asked");
+    let q = call_asking(&s, &anon(), "api.pay", args.clone(), None).await.1.unwrap();
+    let (text, _) = call_asking(&s, &anon(), "api.pay", args.clone(), Some((&q.state, Said::No))).await;
+    assert!(text.starts_with("DECLINED"), "{text}");
+    assert_eq!(srv.hits(), 0);
+    // on the command line, with --yes, whoever types the command is the user
+    let r = s.cli_call(&anon(), "api.pay", json!({}), &[], true).await.unwrap();
+    assert!(result_text(&r).starts_with("ANSWER_INVALID") && srv.hits() == 0, "{r}");
+    s.cli_call(&anon(), "api.pay", args, &[], true).await.unwrap();
+    assert!(srv.hits() == 1 && srv.seen()[0].body.contains("5"));
+}
+
+#[tokio::test]
+async fn a_lost_write_is_known_again_whatever_is_filled_in_the_next_time() {
+    use crate::testserver::Reply as Answer;
+    let (srv, s) = pay_surface("fillslost", |n, _| Answer::json("{}").with_status(if n == 1 { 504 } else { 200 }), &format!("{HOLD}{ASKS}")).await;
+    let who = &anon();
+    let ask = || call_asking(&s, who, "api.pay", json!({}), None);
+    let q = ask().await.1.unwrap();
+    pay_filled_in(&s, json!({}), &q.state, json!(5)).await; // lost
+    let q = ask().await.1.unwrap();
+    assert!(text_of(&q).contains("already sent") && text_of(&q).contains("may have gone through"), "{}", text_of(&q));
+    let (text, again) = pay_filled_in(&s, json!({}), &q.state, json!(6)).await;
+    assert!(text.starts_with("WRITE_IN_DOUBT") && srv.hits() == 1, "{text}");
+    // the answer to "send it again?" has no amount with it: the one just given goes out
+    let (text, _) = call_asking(&s, &anon(), "api.pay", json!({}), Some((&again.unwrap().state, Said::Yes))).await;
+    assert!(text.contains("\"status\":200") && srv.hits() == 2, "{text}");
+    assert!(srv.seen()[1].body.contains("6"), "{}", srv.seen()[1].body);
+}
+
+#[tokio::test]
+async fn a_field_that_a_form_cannot_ask_for_is_refused_at_the_start() {
+    let field = |path: &str, spec: &str| format!("overlays:\n  - {{tool: api.pay, fields: {{{path}: {{{spec}}}}}}}\n");
+    let err = |y: &str| Config::from_yaml(&format!("upstreams: []\n{y}")).err().map(|e| format!("{e:#}")).unwrap_or_default();
+    for path in ["body.password", "body.apiKey", "body.access_token", "body.card.number", "body.card-number", "body.pin", "body.client_secret", "body.cvc"] {
+        assert!(err(&field(path, "user_supplied: \"ask:What is it?\"")).contains("MCP forbids"), "{path}");
+    }
+    assert!(err(&field("body.x", "user_supplied: \"ask:Your Password?\"")).contains("MCP forbids"));
+    for path in ["body.shipping", "body.token_count", "body.card", "body.reason"] {
+        assert_eq!(err(&field(path, "user_supplied: \"ask:What is it?\"")), "", "{path}");
+    }
+    assert!(err(&field("body.x", "user_supplied: \"ask: \"")).contains("no question"));
+    let both = "overlays:\n  - {tool: a.b, defaults: {body.x: 1}, fields: {body.x: {user_supplied: \"ask:What?\"}}}\n";
+    assert!(err(both).contains("never be used"));
+    let flow = "overlays:\n  - {tool: a.b, fields: {k: {user_supplied: \"ask:What?\"}}}\nworkflows:\n  - id: w\n    steps: [{id: s, tool: a.b}]\n";
+    assert!(err(flow).contains("middle of a composite"));
+
+    let build = async |top: String| {
+        let spec = std::env::temp_dir().join(format!("minmcp_form_{}.json", std::process::id()));
+        let body = json!({"content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "string"}, "bad": {"type": "object"}}}}}});
+        let doc = json!({"openapi": "3.0.0", "info": {"title": "p", "version": "1"}, "paths": {"/pay": {
+            "post": {"operationId": "pay", "summary": "Pay.", "requestBody": body, "responses": {}}}}});
+        std::fs::write(&spec, doc.to_string()).unwrap();
+        let yaml = format!("upstreams:\n  - {{name: api, spec: {spec:?}, base_url: \"http://127.0.0.1:9\"}}\n{top}");
+        Surface::build(Config::from_yaml(&yaml).unwrap(), Secrets::env_only()).await
+    };
+    let ask = "user_supplied: \"ask:What?\"";
+    assert!(build(field("body.ok", ask)).await.is_ok());
+    for (path, why) in [("body.bad", "a form can only ask for"), ("body.gone", "no longer has")] {
+        let e = format!("{:#}", build(field(path, ask)).await.err().expect("refused"));
+        assert!(e.contains(why), "{e}");
+    }
+    // told to start all the same, it still doesn't send the call without an answer
+    let s = build(field("body.bad", ask).replace("tool: api.pay", "tool: api.pay, binding: weak")).await.unwrap();
+    let (text, _) = call_asking(&s, &anon(), "api.pay", json!({"body": {"bad": {}}}), None).await;
+    assert!(text.starts_with("USER_SUPPLIED_MISSING"), "{text}");
 }
 
 #[tokio::test]

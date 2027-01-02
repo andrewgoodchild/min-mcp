@@ -52,6 +52,7 @@ mod confirm;
 pub use confirm::{Ask, Question, Reply, Said, What, ANSWER_WITHIN};
 pub(crate) use confirm::{how_long, visible};
 mod dispatch;
+mod form;
 mod generators;
 mod ids;
 mod minify;
@@ -556,9 +557,16 @@ impl Surface {
         self.config.lost_write_confirm
     }
 
-    /// Is the person at the client asked before each call of this tool?
-    fn asks_first(&self, tool_id: &str) -> bool {
-        self.config.overlay_for(tool_id).is_some_and(|o| o.confirm.is_some())
+    /// What an agent is told of a tool whose calls the person at the client is
+    /// asked about first.
+    fn asks_first(&self, tool_id: &str) -> Option<String> {
+        let o = self.config.overlay_for(tool_id).filter(|o| o.asks())?;
+        let mut fields: Vec<&str> = o.fields.iter().filter(|(_, f)| f.spec().asks().is_some()).map(|(p, _)| p.as_str()).collect();
+        fields.sort_unstable();
+        Some(match fields.is_empty() {
+            true => ASKS_FIRST.into(),
+            false => format!("{ASKS_FIRST} They fill in {} then, so leave that out, and don't ask for it yourself.", fields.join(", ")),
+        })
     }
 
     /// Does `tools/list` declare upstream tools by name?
@@ -589,8 +597,8 @@ impl Surface {
                     if self.reshapes_result(id) {
                         obj.remove("outputSchema");
                     }
-                    if self.asks_first(id) {
-                        obj.insert("description".into(), json!(format!("{}\n\n{ASKS_FIRST}", t.description)));
+                    if let Some(note) = self.asks_first(id) {
+                        obj.insert("description".into(), json!(format!("{}\n\n{note}", t.description)));
                     }
                 }
                 visit(def);
@@ -822,8 +830,8 @@ impl Surface {
         // choice vary (indentation is pure token overhead once over budget).
         let render = |schema: &Value, note: Option<&str>, pretty: bool| {
             let mut v = json!({"tool_id": tool_id, "description": t.description});
-            if self.asks_first(tool_id) {
-                v["confirm"] = json!(ASKS_FIRST);
+            if let Some(note) = self.asks_first(tool_id) {
+                v["confirm"] = json!(note);
             }
             if let Some(n) = note {
                 v["schema_minified"] = json!(n);

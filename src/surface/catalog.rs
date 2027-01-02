@@ -55,6 +55,9 @@ pub(crate) struct Catalog {
     /// the agent schema and injected from `source` (`env:VAR`, `file:…`, `vault:…`)
     /// at call time.
     pub(super) user_supplied: HashMap<String, Vec<(String, String)>>,
+    /// tool_id -> the fields the person at the client fills in (`ask:`), which
+    /// are stripped as well.
+    pub(super) asked: HashMap<String, Vec<form::Field>>,
     /// tool_id -> lazily resolved schema. Default-on preflight resolves on every
     /// call; without this a spec tool would re-expand its `$ref`s each time.
     /// Per catalog, so a re-indexed tool never serves its old schema.
@@ -85,6 +88,7 @@ impl Catalog {
         let mut patched: HashMap<String, Value> = HashMap::new();
         let mut tool_headers: HashMap<String, Vec<(String, SecretString)>> = HashMap::new();
         let mut user_supplied: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut asked: HashMap<String, Vec<form::Field>> = HashMap::new();
         for (up, listed) in upstreams.iter().zip(&listings) {
             for t in listed {
                 // static include/exclude: a filtered tool never enters the
@@ -110,6 +114,13 @@ impl Catalog {
                     // A header the overlay sends is no longer the agent's to set.
                     let withheld = patch::withhold_headers(&mut schema, o.headers.keys());
                     if !o.fields.is_empty() || withheld {
+                        // One a form can't ask for stays a source that can't be
+                        // resolved, so the call is refused.
+                        let ask = |path: &String, p: &crate::config::FieldPatch| {
+                            form::Field::new(&schema, path, &p.spec(), p.spec().asks()?).ok()
+                        };
+                        let mut fields: Vec<form::Field> = o.fields.iter().filter_map(|(path, p)| ask(path, p)).collect();
+                        fields.sort_by(|a, b| a.path.cmp(&b.path));
                         apply_field_patches(&mut schema, &o.fields);
                         patched.insert(t.id().to_string(), schema);
                         // Record user-supplied fields for call-time injection (they
@@ -117,10 +128,14 @@ impl Catalog {
                         let us: Vec<(String, String)> = o
                             .fields
                             .iter()
+                            .filter(|(path, _)| !fields.iter().any(|f| f.path == **path))
                             .filter_map(|(path, patch)| {
                                 patch.spec().user_supplied.clone().map(|s| (path.clone(), s))
                             })
                             .collect();
+                        if !fields.is_empty() {
+                            asked.insert(t.id().to_string(), fields);
+                        }
                         if !us.is_empty() {
                             user_supplied.insert(t.id().to_string(), us);
                         }
@@ -150,6 +165,7 @@ impl Catalog {
             patched_schemas: patched,
             tool_headers,
             user_supplied,
+            asked,
             resolved_cache: RwLock::new(HashMap::new()),
             listings,
         })

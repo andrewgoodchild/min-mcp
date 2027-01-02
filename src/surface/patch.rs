@@ -140,6 +140,10 @@ pub(super) fn binding_status(
         .keys()
         .filter(|f| !field_path_exists(resolved, f))
         .map(|f| format!("patches field {f:?}, which the tool's schema no longer has"))
+        .chain(o.fields.iter().filter(|(f, _)| field_path_exists(resolved, f)).filter_map(|(f, p)| {
+            let spec = p.spec();
+            form::Field::new(resolved, f, &spec, spec.asks()?).err()
+        }))
         .chain(shown.map(|f| format!("its `confirm` shows {f:?}, which the tool's schema doesn't have")))
         .collect();
     if !missing.is_empty() {

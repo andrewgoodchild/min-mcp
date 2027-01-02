@@ -556,8 +556,31 @@ pub struct FieldSpec {
     /// see; the value comes from the session/environment, not the model. If the
     /// source can't be resolved at call time, the call fails with a clear
     /// `missing_user_supplied_value` error (never a fabricated success).
+    /// `ask:<question>` has the person at the client fill it in, call by call.
     #[serde(default)]
     pub user_supplied: Option<String>,
+}
+
+impl FieldSpec {
+    /// The question to the user, if this field is theirs to fill in.
+    pub fn asks(&self) -> Option<&str> {
+        self.user_supplied.as_deref()?.strip_prefix("ask:")
+    }
+}
+
+/// Is this something a form must not ask for? MCP forbids it: what is typed in
+/// goes through the client, and often ends up in its history.
+fn looks_secret(path: &str, question: &str) -> bool {
+    const NAMES: [&str; 16] = [
+        "password", "passwd", "passphrase", "passcode", "secret", "token", "apikey", "accesskey", "secretkey", "privatekey",
+        "credential", "credentials", "cvv", "cvc", "cardnumber", "securitycode",
+    ];
+    const WORDS: [&str; 9] =
+        ["password", "passphrase", "passcode", "api key", "access token", "private key", "card number", "cvv", "security code"];
+    let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let (all, last) = (plain(path), plain(path.rsplit('.').next().unwrap_or_default()));
+    let question = question.to_lowercase();
+    last == "pin" || NAMES.iter().any(|n| all.ends_with(n)) || WORDS.iter().any(|w| question.contains(w))
 }
 
 impl FieldPatch {
@@ -740,14 +763,24 @@ fn default_breaker_cooldown() -> u64 {
 
 impl Overlay {
     /// Effective strength: the per-overlay `binding` if set, else derived from
-    /// the config-wide policy. With `confirm` it is strong: a tool that goes by
-    /// another name now would be called without asking.
+    /// the config-wide policy. If the user is asked it is strong: a tool that
+    /// goes by another name now would be called without asking.
     pub fn strength(&self, policy: BindingPolicy) -> BindingStrength {
-        self.binding.unwrap_or(match policy {
-            _ if self.confirm.is_some() => BindingStrength::Strong,
+        self.binding.unwrap_or(if self.asks() { BindingStrength::Strong } else { policy.strength() })
+    }
+
+    /// Is the user asked before each call, to confirm it or to fill in a field?
+    pub fn asks(&self) -> bool {
+        self.confirm.is_some() || self.fields.values().any(|f| f.spec().asks().is_some())
+    }
+}
+
+impl BindingPolicy {
+    pub fn strength(self) -> BindingStrength {
+        match self {
             BindingPolicy::Strict => BindingStrength::Strong,
             BindingPolicy::Warn => BindingStrength::Weak,
-        })
+        }
     }
 }
 
@@ -1374,7 +1407,7 @@ impl Config {
         if self.lost_write_confirm && self.lost_write_hold_s == 0 {
             anyhow::bail!("lost_write_confirm is set but lost_write_hold_s is not: no write is held, so there is nothing to ask");
         }
-        if self.sent_writes_file.is_some() && self.lost_write_hold_s == 0 && !self.overlays.iter().any(|o| o.confirm.is_some()) {
+        if self.sent_writes_file.is_some() && self.lost_write_hold_s == 0 && !self.overlays.iter().any(Overlay::asks) {
             anyhow::bail!(
                 "sent_writes_file is set, but nothing goes by the writes in it: set lost_write_hold_s, or `confirm` in an overlay"
             );
@@ -1464,13 +1497,32 @@ impl Config {
                 }
             }
         }
-        let asks = |tool: &str| self.overlays.iter().any(|o| o.tool == tool && o.confirm.is_some());
+        for o in &self.overlays {
+            for (path, f) in &o.fields {
+                let spec = f.spec();
+                let Some(question) = spec.asks() else { continue };
+                let tool = &o.tool;
+                if question.trim().is_empty() {
+                    anyhow::bail!("overlay for {tool:?}: {path} is asked for with no question; write `ask:` and then what the user is to answer");
+                }
+                if looks_secret(path, question) {
+                    anyhow::bail!(
+                        "overlay for {tool:?}: {path} looks like a password, a key or a card number. MCP forbids asking for \
+                         those in a form, as what is typed in goes through the client. Take it from `env:`, `file:` or `vault:`"
+                    );
+                }
+                if o.defaults.contains_key(path) {
+                    anyhow::bail!("overlay for {tool:?}: {path} has a default, and is also asked for; the default would never be used");
+                }
+            }
+        }
+        let asks = |tool: &str| self.overlays.iter().any(|o| o.tool == tool && o.asks());
         let mut seen = HashSet::new();
         for w in &self.workflows {
             if let Some(s) = w.steps.iter().find(|s| asks(&s.tool)) {
                 anyhow::bail!(
-                    "workflow {:?}, step {:?}: {} has `confirm` in its overlay, and nobody can be asked in the middle \
-                     of a composite: a no would leave it half done. Take the step out, or the `confirm`.",
+                    "workflow {:?}, step {:?}: {} has `confirm` or an `ask:` field in its overlay, and nobody can be asked in \
+                     the middle of a composite: a no would leave it half done. Take the step out, or what asks.",
                     w.id, s.id, s.tool
                 );
             }
