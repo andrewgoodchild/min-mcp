@@ -13,7 +13,6 @@ use std::sync::OnceLock;
 
 use super::sending::{call_key, CallKey};
 use super::*;
-use crate::backend::Reach;
 use crate::config::Confirm;
 
 /// How long a question can be answered.
@@ -26,9 +25,6 @@ const NO_LASTS_MS: u64 = 60_000;
 /// How many answers are remembered, each for as long as it matters. Past it no
 /// more are taken.
 const ANSWERS_MAX: usize = 10_000;
-
-/// For how long a question says that the same write was sent before.
-const SENT_MATTERS_MS: u64 = 24 * 3_600_000;
 
 /// How much a question shows of one argument, and of how many.
 const SHOWN_VALUE_MAX: usize = 200;
@@ -147,7 +143,7 @@ impl StateKey {
     }
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(super) fn unhex(s: &str) -> Option<Vec<u8>> {
     let digits: Option<Vec<u8>> = s.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
     let digits = digits.filter(|d| d.len() % 2 == 0)?;
     Some(digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
@@ -167,60 +163,6 @@ struct Kept {
     used: HashMap<u64, u64>,
     /// The calls somebody said no to.
     no: HashMap<(String, CallKey), u64>,
-    /// The writes that were sent, whoever sent them.
-    sent: HashMap<CallKey, Sent>,
-}
-
-/// What is known of a write that was sent, perhaps more than once.
-#[derive(Default)]
-struct Sent {
-    running: usize,
-    last: u64,
-    /// The one that says most, and when it was sent.
-    came: Option<(Came, u64)>,
-}
-
-/// What came of a write. A later one says more: an error says nothing of the
-/// write before it, which may have gone through.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Came {
-    Error,
-    NoAnswer,
-    Done,
-}
-
-/// A write on its way. Dropped without [`Underway::over`], as when the client
-/// cancels it, nobody knows what came of it.
-pub(super) struct Underway<'a> {
-    answers: &'a Answers,
-    key: CallKey,
-    at: u64,
-    /// `None`: it never left.
-    came: Option<Came>,
-}
-
-impl Underway<'_> {
-    pub(super) fn over(mut self, result: &Result<(Value, Reach)>) {
-        self.came = match result {
-            Ok((_, Reach::NotSent)) => None,
-            Err(_) | Ok((_, Reach::NoAnswer)) => Some(Came::NoAnswer),
-            Ok((r, Reach::Answered)) if r.get("isError").and_then(Value::as_bool) == Some(true) => Some(Came::Error),
-            Ok((_, Reach::Answered)) => Some(Came::Done),
-        };
-    }
-}
-
-impl Drop for Underway<'_> {
-    fn drop(&mut self) {
-        let sent = &mut lock(&self.answers.kept).sent;
-        let Some(s) = sent.get_mut(&self.key) else { return };
-        s.running -= 1;
-        if let Some(came) = self.came {
-            s.came = s.came.max(Some((came, self.at)));
-        } else if s.running == 0 && s.came.is_none() {
-            sent.remove(&self.key);
-        }
-    }
 }
 
 impl Answers {
@@ -246,36 +188,6 @@ impl Answers {
 
     fn refused(&self, caller: &Caller, key: CallKey, now: u64) -> bool {
         lock(&self.kept).no.get(&(caller.rate_key().to_string(), key)).is_some_and(|until| now < *until)
-    }
-
-    /// This write goes out at `now`.
-    pub(super) fn sending(&self, key: CallKey, now: u64) -> Underway<'_> {
-        let sent = &mut lock(&self.kept).sent;
-        sent.retain(|_, s| s.running > 0 || now.saturating_sub(s.last) < SENT_MATTERS_MS);
-        if sent.len() >= ANSWERS_MAX {
-            // only a remark in a question depends on it, so the oldest may go
-            let oldest = sent.iter().filter(|(_, s)| s.running == 0).min_by_key(|(_, s)| s.last).map(|(k, _)| *k);
-            oldest.and_then(|k| sent.remove(&k));
-        }
-        let s = sent.entry(key).or_default();
-        s.running += 1;
-        s.last = now;
-        Underway { answers: self, key, at: now, came: Some(Came::NoAnswer) }
-    }
-
-    /// What the person who is asked about this write should know of it: that it
-    /// was sent before.
-    fn sent_before(&self, key: &CallKey, now: u64) -> Option<String> {
-        let kept = lock(&self.kept);
-        let s = kept.sent.get(key).filter(|s| s.running > 0 || now.saturating_sub(s.last) < SENT_MATTERS_MS)?;
-        let (at, what) = match s.came {
-            Some((Came::Done, at)) => (at, "and went through. Yes does it again."),
-            _ if s.running > 0 => (s.last, "and is still running. Yes may do it twice."),
-            Some((Came::NoAnswer, at)) => (at, "and no clear answer came back, so it may have gone through. If it did, yes does it twice."),
-            Some((Came::Error, at)) => (at, "and came back with an error."),
-            None => return None,
-        };
-        Some(format!("This same call was already sent {} ago {what}", how_long(now.saturating_sub(at) / 1000)))
     }
 }
 
@@ -358,9 +270,13 @@ impl Surface {
                  them. Nothing was sent. Don't try again; tell the user they have to do this another way."
             ));
         };
+        let before = match t.read_only {
+            Some(true) => None,
+            _ => lock(&self.writes).sent_before(&key).map_err(|e| self.writes_unavailable(caller, tool_id, &e))?,
+        };
         log("asked");
         ask.ask(Question {
-            what: What::Call(question(confirm, tool_id, self.answers.sent_before(&key, now).as_deref(), shown, hidden)),
+            what: What::Call(question(confirm, tool_id, before.as_deref(), shown, hidden)),
             state: self.state_key.state(About::Call, caller, &key, self.answers.next.fetch_add(1, Ordering::Relaxed), now),
         });
         refuse(format!(
@@ -486,54 +402,6 @@ mod tests {
         let call = k.state(About::Call, &ann, &key, 5, 1000);
         assert_eq!(number(&k, &ann, &key, &format!("call.{held}"), 1000), None);
         assert_eq!(number(&k, &ann, &key, call.strip_prefix("call.").unwrap(), 1000), None);
-    }
-
-    #[test]
-    fn what_came_of_a_write_is_remembered_by_what_says_most() {
-        let a = Answers::new();
-        let (key, other) = ([7; 32], [8; 32]);
-        let before = |now: u64| a.sent_before(&key, now).unwrap_or_default();
-        let done = |e: bool| Ok((json!({"isError": e}), Reach::Answered));
-        a.sending(key, 0).over(&Ok((Value::Null, Reach::NotSent)));
-        assert_eq!(before(0), "", "it never left");
-        a.sending(key, 1000).over(&done(true));
-        assert_eq!(before(4000), "This same call was already sent 3 seconds ago and came back with an error.");
-        drop(a.sending(key, 5000)); // cancelled
-        let lost = "This same call was already sent 5 seconds ago and no clear answer came back, so it may have gone through. \
-                    If it did, yes does it twice.";
-        assert_eq!(before(10_000), lost);
-        // neither an error nor one that never left says anything of the lost one
-        a.sending(key, 9000).over(&done(true));
-        a.sending(key, 9000).over(&Ok((Value::Null, Reach::NotSent)));
-        assert_eq!(before(10_000), lost);
-        let (one, two) = (a.sending(key, 10_000), a.sending(key, 11_000));
-        two.over(&done(true));
-        assert!(before(12_000).contains("is still running"), "{}", before(12_000));
-        one.over(&done(false));
-        a.sending(key, 20_000).over(&Err(anyhow::anyhow!("lost")));
-        assert_eq!(before(310_000), "This same call was already sent 5 minutes ago and went through. Yes does it again.");
-        assert!(a.sent_before(&other, 0).is_none());
-        // a day after the last one it is no longer said, nor kept
-        assert!(before(SENT_MATTERS_MS + 19_999).contains("24 hours") && before(SENT_MATTERS_MS + 20_000).is_empty());
-        a.sending(other, SENT_MATTERS_MS + 20_000).over(&done(false));
-        assert_eq!(lock(&a.kept).sent.len(), 1);
-    }
-
-    #[test]
-    fn the_oldest_write_is_forgotten_when_there_are_too_many() {
-        let a = Answers::new();
-        let key = |n: usize| {
-            let mut k = [0; 32];
-            k[..8].copy_from_slice(&n.to_le_bytes());
-            k
-        };
-        let running = a.sending(key(0), 0);
-        for n in 1..=ANSWERS_MAX {
-            a.sending(key(n), n as u64).over(&Ok((json!({}), Reach::Answered)));
-        }
-        let known = |n: usize| a.sent_before(&key(n), ANSWERS_MAX as u64).is_some();
-        assert!(known(0) && !known(1) && known(2) && known(ANSWERS_MAX), "the one still running stays");
-        drop(running);
     }
 
     fn asked(show: &[&str], args: Value, hidden: &[&str]) -> String {

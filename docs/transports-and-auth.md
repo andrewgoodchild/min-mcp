@@ -520,7 +520,12 @@ What counts as a read is the upstream's own word for it: a `GET`, or `readOnlyHi
 
 An identical write that is meant to happen twice, such as "add one", has to wait for the first
 one's answer. If it is lost, it has to wait for the hold to end. The held writes are in memory, so
-a restart forgets them, and copies of min-mcp don't share them.
+a restart forgets them, and copies of min-mcp don't share them, unless there is a
+[file for them](#through-a-restart-sent_writes_file).
+
+A write that was answered isn't held, even if the agent never saw the answer, such as when it
+crashed a moment before. The question of an overlay's
+[`confirm`](overlays.md#confirm--ask-the-user-first) does mention such a write.
 
 **`log_before_send`** writes a `send` line, with the tool, the caller and with `log_hmac_key` the
 `args_mac`, before each tool call to an upstream and each further page of one. If the line can't be
@@ -528,6 +533,36 @@ written, the call isn't sent. Reading a resource or a prompt isn't a tool call. 
 call that was cut off when min-mcp itself stopped. It doesn't wait for the disk to survive a power cut.
 
 The code that decides what is held is [formally proved](../proofs/README.md).
+
+#### Through a restart (`sent_writes_file`)
+
+Over stdio, min-mcp stops when the client does. If the client crashes in the middle of a write and is
+started again, the agent often tries the write again, and a min-mcp that kept its writes in memory
+knows nothing of the first. With a file it does:
+
+```yaml
+lost_write_hold_s: 3600
+sent_writes_file: sent-writes.json   # relative to this config
+```
+
+Each write is in the file before it is sent, so one that a crash cuts off is found there, in doubt.
+Without `lost_write_hold_s`, the file has the writes of tools with a
+[`confirm`](overlays.md#confirm--ask-the-user-first), whose next question then mentions them.
+
+- **Several copies of min-mcp can use the same file** on one machine, such as one for each open
+  session of an agent. They then hold back each other's writes. Give them all the same config, and
+  keep the file on a local disk: not every network drive has the locks this needs.
+- **If the file can't be read or written, no write goes out.** The agent gets
+  `WRITES_FILE_UNAVAILABLE`, and reads still work. With a damaged file min-mcp doesn't start.
+- **Deleting the file** lets go of every write in it.
+- **What is in it:** the tool, the time, what came of the write, and a fingerprint of the arguments.
+  With `log_hmac_key` set, a fingerprint can't be matched to arguments without that key. Otherwise
+  its key is in the file, and whoever can read the file can check a guess, such as an amount. Only
+  the user min-mcp runs as can read it; on Windows, that depends on the folder. Changing
+  `log_hmac_key` while a write is in doubt keeps min-mcp from starting.
+
+It survives min-mcp being killed, but doesn't wait for the disk to survive a power cut. Times are by
+the system clock.
 
 #### When the client cancels
 

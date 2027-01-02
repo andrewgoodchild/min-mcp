@@ -1192,9 +1192,15 @@ pub struct Config {
     /// Refuse to send a write again for this many seconds after sending the same
     /// one (same tool, same arguments) if its outcome isn't known: still
     /// running, timed out, cut off, or a 5xx. 0 (default) = off, and the agent
-    /// is only told to check before it retries. Kept in memory.
+    /// is only told to check before it retries. Kept in memory, unless
+    /// `sent_writes_file` is set.
     #[serde(default)]
     pub lost_write_hold_s: u64,
+    /// Keep what `lost_write_hold_s` and an overlay's `confirm` go by, the
+    /// writes that were sent, in this file, for after a restart and for every
+    /// other min-mcp with the same file.
+    #[serde(default)]
+    pub sent_writes_file: Option<String>,
     /// Ask the person at the client whether to send a held write once more,
     /// where the client can (MCP elicitation). Off, or where it can't, a held
     /// write is refused until its hold ends.
@@ -1268,6 +1274,9 @@ impl Config {
                 if log != "stderr" {
                     resolve_rel(&base, log);
                 }
+            }
+            if let Some(file) = &mut cfg.sent_writes_file {
+                resolve_rel(&base, file);
             }
             if let Some(tls) = &mut cfg.http.tls {
                 resolve_rel(&base, &mut tls.cert_file);
@@ -1364,6 +1373,11 @@ impl Config {
         }
         if self.lost_write_confirm && self.lost_write_hold_s == 0 {
             anyhow::bail!("lost_write_confirm is set but lost_write_hold_s is not: no write is held, so there is nothing to ask");
+        }
+        if self.sent_writes_file.is_some() && self.lost_write_hold_s == 0 && !self.overlays.iter().any(|o| o.confirm.is_some()) {
+            anyhow::bail!(
+                "sent_writes_file is set, but nothing goes by the writes in it: set lost_write_hold_s, or `confirm` in an overlay"
+            );
         }
         if self.http.limits.max_body_bytes == 0 {
             anyhow::bail!(

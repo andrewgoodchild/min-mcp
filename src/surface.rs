@@ -64,6 +64,7 @@ mod results;
 mod sending;
 mod shadow;
 mod workflow;
+mod writes;
 #[cfg(test)]
 mod tests;
 
@@ -125,8 +126,8 @@ pub struct Surface {
     resource_origin: Mutex<HashMap<String, Vec<usize>>>,
     /// tool_id -> circuit-breaker state, for tools whose overlay sets `breaker:`.
     breakers: Mutex<HashMap<String, breaker::BreakerState>>,
-    /// Writes that may not be sent again yet (`lost_write_hold_s`).
-    writes: Mutex<sending::Held>,
+    /// The writes that were sent, and may not be sent again yet.
+    writes: Mutex<writes::SentWrites>,
     /// Signs what goes out with a question to the person at the client.
     state_key: confirm::StateKey,
     /// What they said of the calls an overlay asks about (`confirm`).
@@ -241,6 +242,17 @@ impl Surface {
             }
             _ => (None, None),
         };
+        let writes = match &config.sent_writes_file {
+            Some(path) => {
+                let secret = match &config.log_hmac_key {
+                    Some(key_ref) => Some(secrets.expand(key_ref).await.context("resolving log_hmac_key")?),
+                    None => None,
+                };
+                let secret = secret.as_ref().map(|s| s.expose_secret());
+                writes::SentWrites::in_file(config.lost_write_hold_s, path, secret).context("sent_writes_file")?
+            }
+            None => writes::SentWrites::new(config.lost_write_hold_s),
+        };
         // Read before `config` is moved into the surface.
         let config_max_concurrent = config.max_concurrent_calls;
         // Degrading is the point of `optional`, but a proxy with nothing behind
@@ -265,7 +277,7 @@ impl Surface {
             read_cache: Mutex::new(crate::cache_core::Cache::new(n_upstreams)),
             resource_origin: Mutex::new(HashMap::new()),
             breakers: Mutex::new(HashMap::new()),
-            writes: Mutex::new(sending::Held::new()),
+            writes: Mutex::new(writes),
             state_key: confirm::StateKey::new()?,
             answers: confirm::Answers::new(),
             started: Instant::now(),

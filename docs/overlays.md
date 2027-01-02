@@ -231,7 +231,8 @@ If the same write was sent in the last day, by anyone, the question says so, and
 
 That only warns. To have such a write refused, set
 [`lost_write_hold_s`](transports-and-auth.md#calls-that-may-have-happened). Both are forgotten when
-min-mcp restarts, and over stdio it usually stops when the client does.
+min-mcp restarts, and over stdio it usually stops when the client does, unless you set
+[`sent_writes_file`](transports-and-auth.md#through-a-restart-sent_writes_file).
 
 Scopes, rate limits, the authorizer and the local check of the arguments come first, so nobody is
 asked about a call that would be refused by them. A call and its repeat with the answer count

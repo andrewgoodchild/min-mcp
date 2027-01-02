@@ -299,14 +299,8 @@ impl Surface {
                     if self.log.is_some() {
                         line.fields = Some(self.call_fields(&t, args_mac.as_deref(), authz));
                     }
-                    // So that the next question about this write can say it was sent.
-                    let underway = (confirm.is_some() && read_only != Some(true))
-                        .then(|| self.answers.sending(sending::call_key(tool_id, &call_args), self.uptime_ms()));
                     let called = self.upstreams[idx].call_tool(permit, call_args, &extra_headers, meta, deadline).await;
                     self.sent(sending, &called);
-                    if let Some(u) = underway {
-                        u.over(&called);
-                    }
                     called
                 };
                 if called.is_err() {

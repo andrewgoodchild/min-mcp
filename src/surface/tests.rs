@@ -40,7 +40,7 @@ fn test_surface(cfg: Config, tools: Vec<ToolDef>) -> Surface {
         read_cache: Mutex::new(crate::cache_core::Cache::new(2)),
         resource_origin: Mutex::new(std::collections::HashMap::new()),
         breakers: Mutex::new(std::collections::HashMap::new()),
-        writes: Mutex::new(sending::Held::new()),
+        writes: Mutex::new(writes::SentWrites::new(0)),
         state_key: confirm::StateKey::new().unwrap(),
         answers: confirm::Answers::new(),
         started: Instant::now(),
@@ -2787,6 +2787,42 @@ async fn a_question_says_that_the_same_write_was_sent_before() {
 }
 
 #[tokio::test]
+async fn a_restart_forgets_no_write_with_a_file() {
+    use crate::testserver::Reply;
+    let dir = std::env::temp_dir().join(format!("minmcp_restart_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sent.json");
+    // lost, so held; and with no hold, the question says it
+    let hold = format!("lost_write_hold_s: 3600\nsent_writes_file: {file:?}\n");
+    let asks = format!("sent_writes_file: {file:?}\n{CONFIRM}");
+    let lost = |_: usize, _: &crate::testserver::Received| Reply::json("{}").with_status(504);
+    let (_, s) = pay_surface("restart1", lost, &hold).await;
+    pay(&s, 1).await;
+    s.dispatch(&anon(), "api.look", json!({}), &[], None, None).await.unwrap();
+    let (srv, s) = pay_surface("restart2", lost, &hold).await;
+    assert!(pay(&s, 1).await.starts_with("WRITE_IN_DOUBT") && srv.hits() == 0);
+    let (_, s) = pay_surface("restart3", lost, &asks).await;
+    let who = &anon();
+    let before = |q: Option<Question>| text_of(&q.unwrap()).contains("already sent");
+    let ask = |s, amount: u64| call_asking(s, who, "api.pay", json!({"body": {"amount": amount}}), None);
+    assert!(before(ask(&s, 1).await.1));
+    let q = ask(&s, 2).await.1.unwrap();
+    pay_asking(&s, &anon(), 2, Some((&q.state, Said::Yes))).await;
+    let (srv, s) = pay_surface("restart4", |_, _| Reply::json("{}"), &asks).await;
+    assert!(before(ask(&s, 2).await.1) && !before(ask(&s, 3).await.1));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("amount") && !text.contains("api.look"), "{text}");
+
+    // without the file nothing is known, so writes don't go out; reads do
+    std::fs::write(&file, "damaged").unwrap();
+    let (text, asked) = ask(&s, 3).await;
+    assert!(text.starts_with("WRITES_FILE_UNAVAILABLE") && asked.is_none() && srv.hits() == 0, "{text}");
+    s.dispatch(&anon(), "api.look", json!({}), &[], None, None).await.unwrap();
+    assert_eq!(srv.hits(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_question_gives_the_breaker_probe_back() {
     use crate::testserver::Reply;
     let top = format!("{CONFIRM}    breaker: {{consecutive_failures: 1, cooldown_s: 0}}\n");
@@ -2965,6 +3001,9 @@ fn settings_that_could_not_keep_their_promise_are_refused() {
     assert_eq!(err("lost_write_hold_s: 600\n"), "");
     assert!(err("lost_write_confirm: true\n").contains("lost_write_hold_s"));
     assert_eq!(err("lost_write_hold_s: 600\nlost_write_confirm: true\n"), "");
+    assert!(err("sent_writes_file: w.json\n").contains("nothing goes by"));
+    assert_eq!(err("sent_writes_file: w.json\nlost_write_hold_s: 600\n"), "");
+    assert_eq!(err("sent_writes_file: w.json\noverlays:\n  - {tool: a.b, confirm: {message: m}}\n"), "");
 }
 
 /// A surface over a one-operation spec (`POST /x`), written to a file as the
