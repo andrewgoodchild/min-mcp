@@ -65,6 +65,7 @@ impl Surface {
                         "description": o.description.is_some(),
                         "fields": o.fields.keys().collect::<Vec<_>>(),
                         "error_hints": o.error_hints.len(),
+                        "confirm": o.confirm.is_some(),
                         "authored_sha": o.authored_sha,
                         "status": status,          // ok | changed | broken
                         "reasons": reasons,        // why it's changed/broken
@@ -121,7 +122,17 @@ impl Surface {
             let live = cat.origin_sha.get(o.tool.as_str()).cloned().unwrap_or_default();
             let (status, reasons) = binding_status(o, resolved.as_ref(), &live);
             if status == "broken" {
-                out.push((o.tool.clone(), reasons, o.strength(policy)));
+                // `confirm` makes a binding strong so that no tool gets past it
+                // under a new name. An upstream that isn't there has no tools.
+                let absent = self.config.upstreams.iter().any(|u| {
+                    let ours = |id: &str| id.strip_prefix(u.name.as_str()).is_some_and(|rest| rest.starts_with('.'));
+                    ours(&o.tool) && !cat.tools.iter().any(|t| ours(t.id()))
+                });
+                let strength = match o.confirm.is_some() && o.binding.is_none() && absent {
+                    true => crate::config::Overlay { confirm: None, ..o.clone() }.strength(policy),
+                    false => o.strength(policy),
+                };
+                out.push((o.tool.clone(), reasons, strength));
             }
         }
         out
@@ -364,6 +375,7 @@ impl Surface {
         };
 
         let rl = &cfg.rate_limits;
+        let asks_first: Vec<&str> = cfg.overlays.iter().filter(|o| o.confirm.is_some()).map(|o| o.tool.as_str()).collect();
         let overlay_limits = cfg.overlays.iter().filter(|o| o.rate_limit.is_some()).count();
         let audit_log = match &self.log {
             None => "off",
@@ -487,6 +499,7 @@ impl Surface {
                 "report_only": rl.report_only,
                 "overlay_limits": overlay_limits,
             },
+            "asks_first": asks_first,
             "audit": {"log": audit_log, "tamper_evident": tamper_evident},
             "authorizer": {
                 "configured": az.is_some(),

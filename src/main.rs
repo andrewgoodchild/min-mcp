@@ -205,6 +205,9 @@ enum Cmd {
         /// `structuredContent`) instead of its text.
         #[arg(long)]
         json: bool,
+        /// Say yes to the question an overlay's `confirm` asks before the call.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -424,11 +427,11 @@ async fn main() -> Result<()> {
             println!("{}", b.surface.cli_details(&b.caller, &tool_id));
             Ok(())
         }
-        Cmd::Call { common, tool_id, args, fields, json } => {
+        Cmd::Call { common, tool_id, args, fields, json, yes } => {
             let b = build(&common).await?;
             let arguments: Value =
                 serde_json::from_str(&args).context("--args must be a JSON object")?;
-            let result = b.surface.cli_call(&b.caller, &tool_id, arguments, &fields).await?;
+            let result = b.surface.cli_call(&b.caller, &tool_id, arguments, &fields, yes).await?;
             if json {
                 println!("{result}");
             } else {

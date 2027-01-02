@@ -694,6 +694,9 @@ pub struct Overlay {
     /// endpoint) — on top of the fleet-wide `rate_limits`.
     #[serde(default)]
     pub rate_limit: Option<Limit>,
+    /// Ask the person at the client before every call of this tool.
+    #[serde(default)]
+    pub confirm: Option<Confirm>,
     /// Circuit breaker: after `consecutive_failures` isError results this tool
     /// is paused for `cooldown_s` (then one probe call is let through). The
     /// structural fix for identical-retry loops — measured burning 15 turns in
@@ -701,6 +704,18 @@ pub struct Overlay {
     /// ContextForge's circuit_breaker plugin; consecutive-failure subset.)
     #[serde(default)]
     pub breaker: Option<Breaker>,
+}
+
+/// The question before a call (see `Overlay::confirm`).
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Confirm {
+    /// What to ask, such as "Refund this payment?".
+    pub message: String,
+    /// The arguments to show the value of, as dotted paths; the others are
+    /// only named. Empty: all of them.
+    #[serde(default)]
+    pub show: Vec<String>,
 }
 
 /// Per-tool circuit-breaker thresholds (see `Overlay::breaker`).
@@ -725,9 +740,11 @@ fn default_breaker_cooldown() -> u64 {
 
 impl Overlay {
     /// Effective strength: the per-overlay `binding` if set, else derived from
-    /// the config-wide policy.
+    /// the config-wide policy. With `confirm` it is strong: a tool that goes by
+    /// another name now would be called without asking.
     pub fn strength(&self, policy: BindingPolicy) -> BindingStrength {
         self.binding.unwrap_or(match policy {
+            _ if self.confirm.is_some() => BindingStrength::Strong,
             BindingPolicy::Strict => BindingStrength::Strong,
             BindingPolicy::Warn => BindingStrength::Weak,
         })
@@ -1420,9 +1437,29 @@ impl Config {
                     o.tool
                 );
             }
+            if let Some(c) = &o.confirm {
+                if c.message.trim().is_empty() {
+                    anyhow::bail!("overlay for {:?}: confirm.message is empty; say what the user is asked", o.tool);
+                }
+                if let Some(p) = c.show.iter().find(|p| p.contains('[') || p.split('.').any(str::is_empty)) {
+                    anyhow::bail!("overlay for {:?}: confirm.show takes dotted paths such as `body.amount`, not {p:?}", o.tool);
+                }
+                let injected = |p: &String| o.fields.get(p).is_some_and(|f| f.spec().user_supplied.is_some());
+                if let Some(p) = c.show.iter().find(|p| injected(p)) {
+                    anyhow::bail!("overlay for {:?}: confirm.show has {p:?}, which is `user_supplied`; its value is never shown", o.tool);
+                }
+            }
         }
+        let asks = |tool: &str| self.overlays.iter().any(|o| o.tool == tool && o.confirm.is_some());
         let mut seen = HashSet::new();
         for w in &self.workflows {
+            if let Some(s) = w.steps.iter().find(|s| asks(&s.tool)) {
+                anyhow::bail!(
+                    "workflow {:?}, step {:?}: {} has `confirm` in its overlay, and nobody can be asked in the middle \
+                     of a composite: a no would leave it half done. Take the step out, or the `confirm`.",
+                    w.id, s.id, s.tool
+                );
+            }
             if !seen.insert(w.id.as_str()) {
                 anyhow::bail!("duplicate workflow id {:?}: only one would be callable. Rename one.", w.id);
             }

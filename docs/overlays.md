@@ -36,6 +36,7 @@ overlays:
     # timeout_s: 10                     # per-tool call deadline (transport default: 120s)
     # breaker: { consecutive_failures: 5, cooldown_s: 60 }   # trip after N straight errors
     # rate_limit: { calls: 30, per_s: 60 }                   # this tool across ALL callers
+    # confirm: { message: "Create this customer?" }          # ask the user before each call
 ```
 
 Every field is optional; use only what you need.
@@ -149,7 +150,8 @@ that states the ambiguity honestly:
 
 ```
 TIMEOUT: flaky.search did not respond within 10s. The operation may or may not
-have completed upstream — for writes, check state before retrying.
+have completed upstream, and may still be running — for writes, check state before
+retrying, and if nothing shows yet, check again later.
 ```
 
 That wording is deliberate: a timed-out *write* may have committed, so the
@@ -191,6 +193,65 @@ endpoint — on top of the fleet-wide per-caller limits in
 [`rate_limits`](transports-and-auth.md#rate-limits). A refused call is a
 `RATE_LIMITED` isError result with a retry-after, and never reaches the
 upstream, the breaker, or the usage prior.
+
+### `confirm` — ask the user first
+Some calls shouldn't go out on the agent's word alone. With `confirm`, min-mcp asks the person at
+the client before each call of the tool. The upstream needs no support for it, so it works for an
+OpenAPI spec as well as an MCP server:
+
+```yaml
+overlays:
+  - tool: stripe.PostRefunds
+    confirm:
+      message: "Refund this payment?"
+      show: [body.charge, body.amount]     # leave out to show every argument
+```
+
+> Refund this payment? (stripe.PostRefunds)
+>
+> body.charge: "ch_123"
+> body.amount: 5000
+>
+> Also sent: body.reason
+
+The question has the values that will go out, `defaults` included. Arguments that `show` leaves out
+are named, and so are `user_supplied` fields, but their values are not shown.
+
+- **Yes** sends this call, once. If the agent changes an argument or calls again, there is a new
+  question. An answer counts for ten minutes, from the caller who was asked.
+- **No**, or closing the question, sends nothing. The same call is then refused for a minute without
+  asking, so that an agent that keeps trying doesn't wear anybody down.
+- **A client that can't ask** gets `CONFIRMATION_NEEDED`, and nothing is sent. The client needs MCP
+  elicitation, from before or after 2026-07-28.
+
+If the same write was sent in the last day, by anyone, the question says so, and what came of it:
+
+> This same call was already sent 40 seconds ago and no clear answer came back, so it may have gone
+> through. If it did, yes does it twice.
+
+That only warns. To have such a write refused, set
+[`lost_write_hold_s`](transports-and-auth.md#calls-that-may-have-happened). Both are forgotten when
+min-mcp restarts, and over stdio it usually stops when the client does.
+
+Scopes, rate limits, the authorizer and the local check of the arguments come first, so nobody is
+asked about a call that would be refused by them. A call and its repeat with the answer count
+separately against a rate limit. Results of such a tool are never cached. A list that min-mcp pages
+through is asked about once. If a write was lost and is held
+([`lost_write_hold_s`](transports-and-auth.md#calls-that-may-have-happened)), the user may be asked
+two things: whether to make the call, and whether to do so although it may have gone through before.
+
+On the command line, `minmcp call --yes` says yes. `minmcp verify` can't, so its checks fail for
+such a tool. A composite can't have one among its steps: a no would leave it half done, so min-mcp
+doesn't start.
+
+The binding is `strong` unless you say otherwise: if the tool isn't there under this name, or has no
+field that `show` names, min-mcp doesn't start. It might have a new name, and be called without asking.
+
+Questions and answers are in the audit log as `confirm`, without the arguments. Questions are kept in
+memory, so with several copies of min-mcp an answer has to reach the one that asked.
+
+**min-mcp can't tell who answered.** It sees what the client sends back. This protects against an
+agent that acts too soon, not against a client that answers for its user.
 
 ### `verify` — dynamic checks that prove the fix works
 The third leg of the loop — **detect (lint) → fix (overlay) → verify**. Each check
@@ -357,7 +418,7 @@ cosmetic. So strength is per-overlay:
 - `strong` — if broken, refuse to start (fail closed).
 
 The default comes from the config-wide `binding_policy` (`warn`→weak,
-`strict`→strong).
+`strict`→strong). An overlay with a `confirm` is strong by default.
 
 ### Drift detection — `authored_sha`
 Run `minmcp map` to print each tool's `schema_sha` (a stable fingerprint over the

@@ -794,7 +794,7 @@ mod tests {
         let mut tasks = Vec::new();
         for _ in 0..n {
             let (s, c) = (surface.clone(), caller.clone());
-            tasks.push(tokio::spawn(async move { s.cli_call(&c, "remote.echo", json!({}), &[]).await }));
+            tasks.push(tokio::spawn(async move { s.cli_call(&c, "remote.echo", json!({}), &[], false).await }));
         }
         for t in tasks {
             t.await.expect("task").expect("call should succeed");

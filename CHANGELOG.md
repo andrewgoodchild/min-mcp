@@ -6,6 +6,19 @@ All notable changes to min-mcp. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+- **`confirm` in an overlay asks the user before each call of a tool**, showing the arguments you
+  choose. It works for any upstream, OpenAPI specs included, and with clients that support MCP
+  elicitation, from before and after 2026-07-28. If the client can't ask, the call isn't sent.
+  If the same write was sent in the last day, the question says so. `minmcp call --yes` says yes on
+  the command line.
+
+### Changed
+
+- The message after a timeout or a lost connection now says that the call may still be running, and
+  to check again later if nothing shows yet.
+
 ## [0.7.0] — 2026-12-31
 
 ### Changed

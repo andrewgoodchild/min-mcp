@@ -121,8 +121,8 @@ pub(super) fn set_required(container: &mut serde_json::Map<String, Value>, field
 /// Compatibility of one overlay binding against the live tool: `ok`, `changed`
 /// (drift — pinned schema differs but the contract still holds), or `broken`
 /// (the target tool is gone, or a patched field no longer exists). The overlay's
-/// contract is latent in itself: the `fields` it re-describes must exist in the
-/// tool's schema. Response paths can't be checked statically (no response schema)
+/// contract is latent in itself: the `fields` it re-describes, and those its
+/// `confirm` shows, must exist in the tool's schema. Response paths can't be checked statically (no response schema)
 /// — drift on those is caught by the `authored_sha` fingerprint.
 pub(super) fn binding_status(
     o: &crate::config::Overlay,
@@ -134,11 +134,13 @@ pub(super) fn binding_status(
     };
     // Each field path (dotted through `properties`) must resolve to a real field
     // in the tool's *own* (unpatched) schema.
+    let shown = o.confirm.iter().flat_map(|c| &c.show).filter(|f| !field_path_exists(resolved, f));
     let missing: Vec<String> = o
         .fields
         .keys()
         .filter(|f| !field_path_exists(resolved, f))
         .map(|f| format!("patches field {f:?}, which the tool's schema no longer has"))
+        .chain(shown.map(|f| format!("its `confirm` shows {f:?}, which the tool's schema doesn't have")))
         .collect();
     if !missing.is_empty() {
         return ("broken", missing);

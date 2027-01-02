@@ -179,7 +179,8 @@ pub(super) fn workflow_failure(
     };
     if in_doubt {
         fix.push_str(&format!(
-            " Step {:?} may or may not have completed; check state with a read before retrying it.",
+            " Step {:?} may or may not have completed, and may still be running; check state with a read before \
+             retrying it, and if nothing shows yet, check again later.",
             step.id
         ));
     }
